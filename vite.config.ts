@@ -27,9 +27,25 @@ export default defineConfig(() => {
   return {
     plugins: [react(), tailwindcss(), copyMediapipeWasmPlugin()],
     resolve: {
+      dedupe: ['react', 'react-dom'],
       alias: {
         '@': path.resolve(import.meta.dirname, '.'),
       },
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        'firebase/app',
+        'firebase/auth',
+        'firebase/firestore',
+        'lucide-react',
+        'motion/react',
+        '@mediapipe/tasks-vision',
+      ],
     },
     server: {
       // HMR is disabled in AI Studio via DISABLE_HMR env var.

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
-import { AnimatePresence, motion, PanInfo, useReducedMotion } from 'framer-motion';
+import { AnimatePresence, motion, PanInfo, useReducedMotion } from 'motion/react';
 import {
   CheckCircle2,
   ChevronLeft,

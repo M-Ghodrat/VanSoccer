@@ -411,7 +411,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       .filter((b) => b.businessName.length > 0);
 
     if (privateBusinesses === null) throw new Error('Business details are still loading.');
-    await savePlayerBusinesses(user.uid, sanitized);
+    await savePlayerBusinesses(user.uid, sanitized, privateBusinesses.length > 0);
   };
 
   const handleUploadBizLogo = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -450,11 +450,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       await persistBusinesses(nextList);
       setSuccessMsg(`Logo updated for ${target.businessName}.`);
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, `players/${user.uid}`);
-      } catch (wrapped) {
-        setError(wrapped instanceof Error ? wrapped.message : 'Could not upload business logo.');
-      }
+      setError(err instanceof Error ? err.message : 'Could not upload business logo.');
     } finally {
       setUploadingBizLogoKey(null);
     }
@@ -523,11 +519,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           : `Updated "${entry.businessName}".`
       );
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, `players/${user.uid}`);
-      } catch (wrapped) {
-        setError(wrapped instanceof Error ? wrapped.message : 'Failed to save business info.');
-      }
+      setError(err instanceof Error ? err.message : 'Failed to save business info.');
     } finally {
       setSavingBusiness(false);
     }
@@ -549,11 +541,7 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       }
       setSuccessMsg(`Removed "${target.businessName}".`);
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, `players/${user.uid}`);
-      } catch (wrapped) {
-        setError(wrapped instanceof Error ? wrapped.message : 'Failed to remove business info.');
-      }
+      setError(err instanceof Error ? err.message : 'Failed to remove business info.');
     } finally {
       setSavingBusiness(false);
     }

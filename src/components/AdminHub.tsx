@@ -1,4 +1,8 @@
-import { savePlayerBusinesses } from '../utils/playerBusinesses';
+import {
+  makeBusinessId,
+  sanitizePlayerBusinessEntry as sanitizeBusinessEntry,
+  savePlayerBusinesses,
+} from '../utils/playerBusinesses';
 import React, { useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
 import { collection, onSnapshot, deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
@@ -40,28 +44,6 @@ import { formatPhoneNumber } from '../utils/phone';
 import { BusinessCategorySelect } from './BusinessCategorySelect';
 import { CircularPhotoCropper, CroppedPhotoResult } from './CircularPhotoCropper';
 import { PlayerKitShouldersSvg } from './SoccerPitch';
-
-function makeBusinessId(): string {
-  return `biz_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-}
-
-function sanitizeBusinessEntry(biz: PlayerBusinessInfo): PlayerBusinessInfo {
-  const safeId =
-    biz.id && /^[a-zA-Z0-9_-]{1,64}$/.test(biz.id) ? biz.id : makeBusinessId();
-  const safeUrl = biz.website ? normalizeSafeHttpUrl(biz.website) : '';
-  const safeLogo = biz.logoUrl ? normalizeSafeImageUrl(biz.logoUrl) : '';
-  return {
-    id: safeId,
-    businessName: biz.businessName.trim().slice(0, 80),
-    category: (biz.category || '').trim().slice(0, 50),
-    tagline: (biz.tagline || '').trim().slice(0, 160),
-    phone: formatPhoneNumber(biz.phone),
-    website: safeUrl,
-    address: (biz.address || '').trim().slice(0, 120),
-    logoUrl: safeLogo,
-    allowPromotion: biz.allowPromotion !== false,
-  };
-}
 
 interface AdminHubProps {
   user: User;
@@ -617,7 +599,8 @@ export const AdminHub: React.FC<AdminHubProps> = ({
     setError(null);
     try {
       if (!privateBusinesses) throw new Error('Business details are still loading.');
-      await savePlayerBusinesses(formPlayerUid, nextList);
+      const hadPrivate = (privateBusinesses.get(formPlayerUid)?.length ?? 0) > 0;
+      await savePlayerBusinesses(formPlayerUid, nextList, hadPrivate);
 
       setNotice(
         isNew
@@ -626,11 +609,7 @@ export const AdminHub: React.FC<AdminHubProps> = ({
       );
       closeBusinessModal();
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, `players/${formPlayerUid}`);
-      } catch (wrapped) {
-        setError(wrapped instanceof Error ? wrapped.message : 'Failed to save business.');
-      }
+      setError(err instanceof Error ? err.message : 'Failed to save business.');
     } finally {
       setSavingBusiness(false);
     }
@@ -649,18 +628,15 @@ export const AdminHub: React.FC<AdminHubProps> = ({
       const nextList = current.filter((b) => b.id !== business.id);
 
       if (!privateBusinesses) throw new Error('Business details are still loading.');
-      await savePlayerBusinesses(playerUid, nextList);
+      const hadPrivate = (privateBusinesses.get(playerUid)?.length ?? 0) > 0;
+      await savePlayerBusinesses(playerUid, nextList, hadPrivate);
 
       setNotice(
         `Deleted "${business.businessName}" for ${targetPlayer.firstName} ${targetPlayer.lastName}.`
       );
       closeBusinessModal();
     } catch (err) {
-      try {
-        handleFirestoreError(err, OperationType.UPDATE, `players/${playerUid}`);
-      } catch (wrapped) {
-        setError(wrapped instanceof Error ? wrapped.message : 'Failed to delete business.');
-      }
+      setError(err instanceof Error ? err.message : 'Failed to delete business.');
     } finally {
       setSavingBusiness(false);
     }

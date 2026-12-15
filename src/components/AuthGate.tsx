@@ -19,6 +19,7 @@ import {
   lookupEmailByUsername,
   validateUsername,
 } from '../utils/usernameAuth';
+import vancouverPitchHero from '../assets/images/vancouver_pitch_hero_1794555179079.jpg';
 
 interface AuthGateProps {
   unverifiedUser: User | null;
@@ -270,7 +271,7 @@ export const AuthGate: React.FC<AuthGateProps> = ({ unverifiedUser, onUserVerifi
         >
           {!heroImgFailed ? (
             <img
-              src="/src/assets/images/vancouver_pitch_hero_1794555179079.jpg"
+              src={vancouverPitchHero}
               alt="Evening floodlit soccer pitch in Vancouver"
               referrerPolicy="no-referrer"
               onError={() => setHeroImgFailed(true)}

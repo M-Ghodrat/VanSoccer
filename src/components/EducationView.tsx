@@ -5,6 +5,7 @@ import { motion, useReducedMotion } from 'motion/react';
 import { BookOpen, Plus, Trash2, X } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import { EducationPost, PlayerProfile, SOCCER_POSITIONS } from '../types';
+import vancouverPitchHero from '../assets/images/vancouver_pitch_hero_1794555179079.jpg';
 
 interface EducationViewProps {
   user: User;
@@ -297,7 +298,7 @@ export const EducationView: React.FC<EducationViewProps> = ({ user, profile, pos
       <div className="relative overflow-hidden rounded-2xl bg-slate-950 border border-slate-800 p-6 sm:p-10 shadow-xl flex flex-col items-center justify-center">
         {!heroImgFailed ? (
           <img
-            src="/src/assets/images/vancouver_pitch_hero_1794555179079.jpg"
+            src={vancouverPitchHero}
             alt="Evening floodlit soccer pitch"
             referrerPolicy="no-referrer"
             onError={() => setHeroImgFailed(true)}
