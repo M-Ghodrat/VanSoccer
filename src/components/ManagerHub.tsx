@@ -735,7 +735,9 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
         throw new Error(
           typeof data.error === 'string' && data.error
             ? data.error
-            : 'AI formation service failed.'
+            : typeof data.errorMessage === 'string' && data.errorMessage
+              ? data.errorMessage
+              : `AI formation service failed (${response.status}).`
         );
       }
 

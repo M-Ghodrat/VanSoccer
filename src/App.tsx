@@ -85,12 +85,14 @@ const PaymentsHub = lazy(() => import('./components/PaymentsHub').then((module) 
 const RibbonManager = lazy(() => import('./components/RibbonManager').then((module) => ({ default: module.RibbonManager })));
 const PlayerRatingDeck = lazy(() => import('./components/PlayerRatingDeck').then((module) => ({ default: module.PlayerRatingDeck })));
 const ClubRulesView = lazy(() => import('./components/ClubRulesView').then((module) => ({ default: module.ClubRulesView })));
+const BusinessDirectoryView = lazy(() => import('./components/BusinessDirectoryView').then((module) => ({ default: module.BusinessDirectoryView })));
 
 type AppTab =
   | 'lineup'
   | 'matchday'
   | 'matches'
   | 'stats'
+  | 'directory'
   | 'education'
   | 'conduct'
   | 'ratings'
@@ -729,6 +731,7 @@ export default function App() {
     { id: 'setting', label: 'Setting', icon: Settings, visible: isManagerOrAdmin, tier: 'manager' },
     { id: 'education', label: 'Education', icon: BookOpen, visible: true, tier: 'player' },
     { id: 'conduct', label: 'Code of Conduct', icon: Scale, visible: true, tier: 'player' },
+    { id: 'directory', label: 'Business Directory', icon: Briefcase, visible: true, tier: 'player' },
     { id: 'admin', label: 'Admin', icon: Shield, visible: isAdmin, tier: 'admin' },
     { id: 'ribbon', label: 'Ads & Notices', icon: Megaphone, visible: isAdmin, tier: 'admin' },
   ];
@@ -1356,11 +1359,15 @@ export default function App() {
             {activeTab === 'matches' && (
               <MatchesView
                 currentUserId={user.uid}
+                user={user}
                 matches={matches}
+                completedMatches={completedMatches}
                 activeMatch={activeMatch}
                 activeMatchVotes={activeMatchVotes}
+                players={players}
                 playersById={playersById}
                 maxPlayers={settings.maxPlayers ?? DEFAULT_MAX_PLAYERS}
+                canManageStats={isManagerOrAdmin}
                 onNavigateMatchday={() => setActiveTab('matchday')}
                 onNavigateManager={isManagerOrAdmin ? () => setActiveTab('lineup') : undefined}
               />
@@ -1383,6 +1390,14 @@ export default function App() {
                 completedMatches={completedMatches}
                 skillArrowThresholds={settings.skillArrowThresholds}
                 canEdit={isManagerOrAdmin}
+              />
+            )}
+
+            {activeTab === 'directory' && (
+              <BusinessDirectoryView
+                players={players}
+                currentUserId={user.uid}
+                onManageMyBusiness={() => handleSelectTab('profile')}
               />
             )}
 

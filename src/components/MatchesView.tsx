@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRight, Calendar, CheckCircle2, Clock, Search, Trophy, Users, X } from 'lucide-react';
+import { User } from 'firebase/auth';
+import { ArrowRight, Calendar, CheckCircle2, Clock, Pencil, Search, Trophy, Users, X } from 'lucide-react';
 import { DropInMatch, getTeamColorPalette, MatchVote, PlayerProfile } from '../types';
 import {
   formatMatchDisplayTitle,
@@ -7,17 +8,22 @@ import {
   isRedundantMatchTitle,
   partitionAttendingVotes,
 } from '../utils/clubUtils';
+import { PostMatchStatsEditor } from './PostMatchStatsEditor';
 import { SoccerPitch } from './SoccerPitch';
 import { SoccerBallIcon } from './SoccerBallIcon';
 import { TeamJerseyIcon } from './TeamJerseyIcon';
 
 interface MatchesViewProps {
   currentUserId: string;
+  user?: User;
   matches: DropInMatch[];
+  completedMatches?: DropInMatch[];
   activeMatch: DropInMatch | null;
   activeMatchVotes: MatchVote[];
+  players?: PlayerProfile[];
   playersById: Map<string, PlayerProfile>;
   maxPlayers: number;
+  canManageStats?: boolean;
   onNavigateMatchday: () => void;
   onNavigateManager?: () => void;
 }
@@ -36,11 +42,15 @@ interface MyMatchParticipation {
 
 export const MatchesView: React.FC<MatchesViewProps> = ({
   currentUserId,
+  user,
   matches,
+  completedMatches,
   activeMatch,
   activeMatchVotes,
+  players,
   playersById,
   maxPlayers,
+  canManageStats = false,
   onNavigateMatchday,
   onNavigateManager,
 }) => {
@@ -50,6 +60,8 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
   const [selectedMatchId, setSelectedMatchId] = useState<string>(
     activeMatch?.id || matches[0]?.id || ''
   );
+  const [isEditingStats, setIsEditingStats] = useState(false);
+  const [statsNotice, setStatsNotice] = useState<string | null>(null);
 
   const { confirmedVotes, waitlistedVotes } = useMemo(
     () => partitionAttendingVotes(activeMatchVotes, maxPlayers),
@@ -174,6 +186,24 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
   const selectedMatch = useMemo(
     () => filteredMatches.find((m) => m.id === selectedMatchId) || filteredMatches[0] || null,
     [filteredMatches, selectedMatchId]
+  );
+
+  const allCompletedMatches = useMemo(
+    () => completedMatches ?? pastMatches,
+    [completedMatches, pastMatches]
+  );
+  const allPlayersList = useMemo(
+    () => players ?? Array.from(playersById.values()),
+    [players, playersById]
+  );
+
+  useEffect(() => {
+    setIsEditingStats(false);
+    setStatsNotice(null);
+  }, [selectedMatch?.id]);
+
+  const canEditSelectedPastMatch = Boolean(
+    canManageStats && user && selectedMatch && selectedMatch.status === 'completed'
   );
 
   const selectedParticipation = selectedMatch
@@ -452,17 +482,63 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
                       </div>
                     </div>
 
-                    {isSelectedActive && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0 self-start">
+                      {canEditSelectedPastMatch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsEditingStats((prev) => !prev);
+                            setStatsNotice(null);
+                          }}
+                          className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                            isEditingStats
+                              ? 'bg-slate-200 hover:bg-slate-300 text-slate-800'
+                              : 'bg-emerald-700 hover:bg-emerald-800 text-white'
+                          }`}
+                        >
+                          {isEditingStats ? (
+                            <>
+                              <X className="w-3.5 h-3.5" />
+                              Close Editor
+                            </>
+                          ) : (
+                            <>
+                              <Pencil className="w-3.5 h-3.5" />
+                              Edit Scores &amp; Stats
+                            </>
+                          )}
+                        </button>
+                      )}
+
+                      {isSelectedActive && (
+                        <button
+                          type="button"
+                          onClick={onNavigateMatchday}
+                          className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          Matchday
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {statsNotice && !isEditingStats && (
+                    <div className="px-3 py-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                        {statsNotice}
+                      </span>
                       <button
                         type="button"
-                        onClick={onNavigateMatchday}
-                        className="px-3.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 self-start"
+                        onClick={() => setStatsNotice(null)}
+                        aria-label="Dismiss notice"
+                        className="text-emerald-700 hover:text-emerald-900"
                       >
-                        Matchday
-                        <ArrowRight className="w-3.5 h-3.5" />
+                        <X className="w-3.5 h-3.5" />
                       </button>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
                   {/* Personal Participation Hint Bar */}
                   {selectedParticipation &&
@@ -672,6 +748,19 @@ export const MatchesView: React.FC<MatchesViewProps> = ({
                       );
                     })()}
                 </div>
+
+                {/* Inline Post-Match Scores & Stats Editor for Managers/Admins */}
+                {isEditingStats && canEditSelectedPastMatch && user && (
+                  <PostMatchStatsEditor
+                    user={user}
+                    completedMatches={allCompletedMatches}
+                    selectedMatchId={selectedMatch.id}
+                    hideMatchSelector={true}
+                    players={allPlayersList}
+                    playersById={playersById}
+                    onSavedNotice={(msg) => setStatsNotice(msg)}
+                  />
+                )}
 
                 {/* Tactical Lineup (minimal: no header metadata, no avg age, no table below, compact icons, scorer balls) */}
                 {selectedMatch.currentFormation ? (() => {

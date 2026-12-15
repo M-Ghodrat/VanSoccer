@@ -39,6 +39,7 @@ interface PostMatchStatsEditorProps {
   completedMatches: DropInMatch[];
   selectedMatchId?: string;
   onSelectMatchId?: (matchId: string) => void;
+  hideMatchSelector?: boolean;
   players: PlayerProfile[];
   playersById: Map<string, PlayerProfile>;
   onSavedNotice?: (msg: string) => void;
@@ -105,6 +106,7 @@ export const PostMatchStatsEditor: React.FC<PostMatchStatsEditorProps> = ({
   completedMatches,
   selectedMatchId,
   onSelectMatchId,
+  hideMatchSelector = false,
   players,
   playersById,
   onSavedNotice,
@@ -675,7 +677,7 @@ export const PostMatchStatsEditor: React.FC<PostMatchStatsEditorProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {sortedMatches.length > 1 && (
+          {!hideMatchSelector && sortedMatches.length > 1 && (
             <select
               value={match.id}
               onChange={(e) => handleSelectMatch(e.target.value)}

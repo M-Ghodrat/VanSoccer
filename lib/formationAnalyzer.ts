@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 
 export interface AnalyzePlayerInput {
   uid: string;
@@ -271,25 +271,28 @@ function sanitizeFormationOutput(
 }
 
 export async function analyzeFormationRequest(rawBody: unknown) {
-  if (process.env.ENABLE_AI_FORMATIONS !== 'true') {
+  if (process.env.ENABLE_AI_FORMATIONS === 'false') {
     throw new ApiHttpError(503, 'AI formations are disabled. Use the manual team builder.');
   }
   const body = sanitizeIncomingRequest(rawBody);
-  const playerAliases = new Map(body.players.map((player, index) => [player.uid, `player_${index + 1}`]));
+  const playerAliases = new Map(body.players.map((player, index) => [player.uid, `p${index + 1}`]));
   if (playerAliases.size !== body.players.length) throw new ApiHttpError(400, 'Duplicate players.');
   const originalIds = new Map([...playerAliases].map(([uid, alias]) => [alias, uid]));
   const positions = (values: string[]) => values.filter((value) => Object.hasOwn(POSITION_DEFAULT_COORDS, value));
-  const lineupInputs = body.players.map((player) => ({
-    uid: playerAliases.get(player.uid),
-    goalieOption: player.goalieOption,
-    favoritePositions: positions(player.favoritePositions),
-    assessedPositions: positions(player.assessedPositions),
-    avgSkill: player.avgSkill,
-    avgStamina: player.avgStamina,
-    pastTeammateCounts: Object.fromEntries([...playerAliases].flatMap(([uid, alias]) =>
+  const lineupInputs = body.players.map((player) => {
+    const pastEntries = [...playerAliases].flatMap(([uid, alias]) =>
       player.pastTeammateCounts[uid] > 0 ? [[alias, player.pastTeammateCounts[uid]]] : []
-    )),
-  }));
+    );
+    return {
+      uid: playerAliases.get(player.uid),
+      gk: player.goalieOption,
+      fav: positions(player.favoritePositions),
+      pos: positions(player.assessedPositions),
+      skill: Math.round(player.avgSkill),
+      stam: Math.round(player.avgStamina),
+      ...(pastEntries.length > 0 ? { past: Object.fromEntries(pastEntries) } : {}),
+    };
+  });
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
@@ -305,81 +308,135 @@ export async function analyzeFormationRequest(rawBody: unknown) {
     },
   });
 
-  const prompt = `You are a head tactician for a Vancouver drop-in soccer club.
-Analyze the ${body.players.length} attending players and split them into exactly ${body.teamCount} balanced teams.
+  const prompt = `Split these ${body.players.length} soccer players into exactly ${body.teamCount} balanced teams (${body.teamColors.join(', ')}).
+Rules:
+1. Include EVERY uid exactly once. Team sizes differ by at most 1.
+2. gk="only_goalie" MUST play GK (pitchX:50, pitchY:88), spread across separate teams. Otherwise place a gk="willing" player at GK. Avoid gk="none" at GK unless no goalie exists.
+3. Balance avg skill & stamina across teams; prefer pos (assessed) then fav (favorite); minimize pairing players with high "past" co-occurrence counts.
+4. pitchX: 12..88, pitchY: 88 (GK) down to 14 (ST). Spread coordinates so players do not overlap. Valid codes: GK, LB, CB, RB, CDM, LM, CM, RM, CAM, LW, RW, ST.
+5. Keep each player rationale ultra-brief (3-6 words) and summary 2 sentences max.
 
-HARD CONSTRAINTS & GOALS:
-1. Every single player UID in the input list MUST appear in exactly one team. Do not omit or duplicate any player.
-2. Team sizes must be as equal as possible (differ by at most 1 player).
-3. Goalkeepers:
-   - Players with goalieOption === "only_goalie" MUST be assigned position "GK" (pitchX: 50, pitchY: 88). Distribute them across separate teams.
-   - If a team does not have an "only_goalie" player, assign a player with goalieOption === "willing" to "GK" (pitchX: 50, pitchY: 88).
-   - Players with goalieOption === "none" should NOT be placed in GK unless no willing/only_goalie players exist at all.
-4. Balance across teams:
-   - Equalize average skill (0-100 scale) and average stamina (0-100 scale) across all ${body.teamCount} teams.
-   - Match players to their manager-assessed positions first, then their favorite positions.
-   - Promote fresh chemistry: look at each player's "pastTeammateCounts" map and try to group players who have low shared match counts (0 or low numbers) together rather than keeping the exact same cliques every week.
-5. Pitch Coordinates (for each team's 2D tactical field view):
-   - pitchX: 12 (left touchline) to 88 (right touchline). Spread wingers/fullbacks wide and center-backs/strikers central so player markers NEVER overlap!
-   - pitchY: 88 (own goal line / GK) up to 14 (attacking striker). Defenders ~66-74, defensive mids ~54-58, central/wide mids ~40-48, attacking mids ~30-35, wingers/strikers ~14-24.
-   - Use standard position codes: GK, LB, CB, RB, CDM, LM, CM, RM, CAM, LW, RW, ST.
-
-ATTENDING PLAYERS DATA:
+PLAYERS:
 ${JSON.stringify(lineupInputs)}`;
 
-  const response = await ai.models.generateContent({
-    model: 'gemini-4-hydrogen',
-    contents: prompt,
-    config: {
-      systemInstruction:
-        'You are an expert football squad builder. Return strictly valid JSON matching the schema. Balance skill, stamina, age, goalkeeper coverage, positional fit, and teammate novelty while preventing overlapping pitch coordinates.',
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          summary: {
-            type: Type.STRING,
-            description:
-              'Concise 2-3 sentence tactical overview explaining how teams were balanced across skill, stamina, age, goalies, and fresh pairings.',
-          },
-          teams: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                teamIndex: { type: Type.INTEGER },
-                teamName: { type: Type.STRING },
-                color: { type: Type.STRING },
-                formationShape: {
-                  type: Type.STRING,
-                  description: 'Formation label e.g. 1-4-3-3 or 1-2-3-1',
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      summary: {
+        type: Type.STRING,
+        description:
+          'Concise 1-2 sentence tactical overview explaining how teams were balanced.',
+      },
+      teams: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            teamIndex: { type: Type.INTEGER },
+            teamName: { type: Type.STRING },
+            color: { type: Type.STRING },
+            formationShape: {
+              type: Type.STRING,
+              description: 'Formation label e.g. 1-4-3-3 or 1-2-3-1',
+            },
+            players: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  uid: { type: Type.STRING },
+                  assignedPosition: { type: Type.STRING },
+                  pitchX: { type: Type.NUMBER },
+                  pitchY: { type: Type.NUMBER },
+                  rationale: { type: Type.STRING },
                 },
-                players: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      uid: { type: Type.STRING },
-                      assignedPosition: { type: Type.STRING },
-                      pitchX: { type: Type.NUMBER },
-                      pitchY: { type: Type.NUMBER },
-                      rationale: { type: Type.STRING },
-                    },
-                    required: ['uid', 'assignedPosition', 'pitchX', 'pitchY', 'rationale'],
-                  },
-                },
+                required: ['uid', 'assignedPosition', 'pitchX', 'pitchY', 'rationale'],
               },
-              required: ['teamIndex', 'teamName', 'color', 'formationShape', 'players'],
             },
           },
+          required: ['teamIndex', 'teamName', 'color', 'formationShape', 'players'],
         },
-        required: ['summary', 'teams'],
       },
     },
-  });
+    required: ['summary', 'teams'],
+  };
+
+  const modelsToTry = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+  let lastError: unknown = null;
+  let response: Awaited<ReturnType<typeof ai.models.generateContent>> | null = null;
+
+  for (const model of modelsToTry) {
+    try {
+      response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction:
+            'You are a soccer squad tactician. Return strictly valid JSON matching the schema. Balance skill, stamina, goalies, positional fit, and fresh teammate pairings without overlapping pitch coordinates.',
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+      break;
+    } catch (err) {
+      lastError = err;
+      const status =
+        typeof (err as { status?: unknown })?.status === 'number'
+          ? (err as { status: number }).status
+          : 0;
+      const message = err instanceof Error ? err.message : String(err);
+      // Only fall back to secondary model on transient availability/rate/model-not-found errors
+      const retryable =
+        status === 503 ||
+        status === 429 ||
+        status === 404 ||
+        status === 500 ||
+        /UNAVAILABLE|RESOURCE_EXHAUSTED|NOT_FOUND|high demand|overloaded/i.test(message);
+      if (!retryable) {
+        break;
+      }
+      console.warn(`Formation model ${model} failed (${status || 'error'}), trying fallback:`, message);
+    }
+  }
+
+  if (!response) {
+    const status =
+      typeof (lastError as { status?: unknown })?.status === 'number'
+        ? (lastError as { status: number }).status
+        : 502;
+    const rawMsg = lastError instanceof Error ? lastError.message : 'AI model call failed.';
+    if (status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(rawMsg)) {
+      throw new ApiHttpError(
+        403,
+        'Gemini API key was rejected. Please verify GEMINI_API_KEY in your environment settings.'
+      );
+    }
+    if (status === 429 || /RESOURCE_EXHAUSTED/i.test(rawMsg)) {
+      throw new ApiHttpError(
+        429,
+        'Gemini API quota limit reached. Please wait a moment or check your API key billing tier.'
+      );
+    }
+    if (status === 503 || /UNAVAILABLE|high demand/i.test(rawMsg)) {
+      throw new ApiHttpError(
+        503,
+        'Gemini AI is temporarily experiencing high demand. Please try again in a few seconds.'
+      );
+    }
+    throw new ApiHttpError(
+      status >= 400 && status < 600 ? status : 502,
+      'AI formation model failed to respond. Please try again.'
+    );
+  }
 
   const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as Parameters<typeof sanitizeFormationOutput>[0];
+  let parsed: Parameters<typeof sanitizeFormationOutput>[0];
+  try {
+    parsed = JSON.parse(rawText) as Parameters<typeof sanitizeFormationOutput>[0];
+  } catch {
+    throw new ApiHttpError(502, 'AI formation returned invalid JSON. Please try again.');
+  }
   for (const team of parsed.teams ?? []) {
     for (const player of team.players ?? []) player.uid = originalIds.get(player.uid) ?? '';
   }
