@@ -9,7 +9,8 @@
     "start": "NODE_ENV=production tsx server.ts",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "postinstall": "node scripts/patch-jwks-lambda.mjs"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",
@@ -41,5 +42,10 @@
   },
   "engines": {
     "node": ">=24.12.0"
+  },
+  "overrides": {
+    "firebase-admin": {
+      "jwks-rsa": "4.1.0"
+    }
   }
 }
