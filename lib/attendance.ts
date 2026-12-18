@@ -28,8 +28,14 @@ export async function updateAttendance(header: string | null | undefined, input:
     }
     if (!match.exists) throw new ApiHttpError(404, 'Match unavailable.');
     const matchData = match.data() as DropInMatch;
-    const { canJoin, canWithdraw } = getAttendanceWindow(matchData, Date.now());
-    if (!canWithdraw) throw new ApiHttpError(409, 'This match has already started.');
+    const nowMs = Date.now();
+    const { canJoin, canWithdraw, isLocked } = getAttendanceWindow(matchData, nowMs);
+    if (matchData.status === 'completed' || nowMs >= Date.parse(matchData.kickoffIso)) {
+      throw new ApiHttpError(409, 'This match has already started.');
+    }
+    if (isLocked || !canWithdraw) {
+      throw new ApiHttpError(409, 'The poll deadline has passed and voting is locked. A manager can reopen it.');
+    }
     if (attending === true) {
       if (!canJoin) throw new ApiHttpError(409, 'The attendance poll is closed.');
       const month = getMonthKey(match.get('kickoffIso'));

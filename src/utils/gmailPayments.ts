@@ -356,18 +356,12 @@ function detectMonthKeysFromReceipt(
   }
 
   if (explicitMonths.size > 0) {
-    return Array.from(explicitMonths).sort().slice(0, 6);
+    return Array.from(explicitMonths).sort().slice(0, 24);
   }
 
-  // Infer multi-month payments when amount is a clean multiple of the monthly fee (e.g. $40 = 2 months)
-  if (
-    amount !== null &&
-    monthlyFee > 0 &&
-    amount >= monthlyFee &&
-    amount <= monthlyFee * 6 &&
-    Math.abs(amount % monthlyFee) < 0.01
-  ) {
-    const count = Math.max(1, Math.min(6, Math.round(amount / monthlyFee)));
+  // Infer multi-month payments based on club monthly fee (e.g. $100 / $25 = 4 months)
+  if (amount !== null && monthlyFee > 0 && amount + 0.001 >= monthlyFee) {
+    const count = Math.max(1, Math.min(24, Math.floor((amount + 0.001) / monthlyFee)));
     return Array.from({ length: count }, (_, idx) => addMonthsToMonthKey(baseMonthKey, idx));
   }
 

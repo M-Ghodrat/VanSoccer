@@ -11,6 +11,7 @@ import {
   Crop,
   ExternalLink,
   ImagePlus,
+  Lock,
   MapPin,
   Pencil,
   Phone,
@@ -22,7 +23,9 @@ import {
 } from 'lucide-react';
 import { BOOTSTRAPPED_ADMIN_EMAIL, db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  computeOverallFromSkills,
   getPlayerBusinesses,
+  isPlayerTechnicalCommittee,
   MAX_PLAYER_BUSINESSES,
   normalizeSafeHttpUrl,
   normalizeSafeImageUrl,
@@ -31,6 +34,9 @@ import {
   PlayerPrivateInfo,
   PlayerProfile,
   POSITION_LABELS,
+  RADAR_STAT_KEYS,
+  RADAR_STAT_META,
+  RadarStatKey,
   SOCCER_POSITIONS,
 } from '../types';
 import { calculateAgeFromDob } from '../utils/clubUtils';
@@ -89,6 +95,44 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   const [pos1, setPos1] = useState(profile?.favoritePositions?.[0] || 'CM');
   const [pos2, setPos2] = useState(profile?.favoritePositions?.[1] || 'CDM');
   const [pos3, setPos3] = useState(profile?.favoritePositions?.[2] || 'CB');
+  const [selfSkillStrs, setSelfSkillStrs] = useState<Record<RadarStatKey, string>>({
+    attack: String(profile?.selfSkills?.attack ?? 60),
+    technique: String(profile?.selfSkills?.technique ?? 60),
+    stamina: String(profile?.selfSkills?.stamina ?? 60),
+    defense: String(profile?.selfSkills?.defense ?? 60),
+    speed: String(profile?.selfSkills?.speed ?? 60),
+    physics: String(profile?.selfSkills?.physics ?? 60),
+  });
+
+  const parsedSelfSkills = useMemo(() => {
+    const parse = (raw: string): number | null => {
+      if (raw.trim() === '') return null;
+      const n = Number(raw);
+      if (Number.isNaN(n)) return null;
+      return Math.max(0, Math.min(100, Math.round(n)));
+    };
+    return {
+      attack: parse(selfSkillStrs.attack),
+      technique: parse(selfSkillStrs.technique),
+      stamina: parse(selfSkillStrs.stamina),
+      defense: parse(selfSkillStrs.defense),
+      speed: parse(selfSkillStrs.speed),
+      physics: parse(selfSkillStrs.physics),
+    };
+  }, [selfSkillStrs]);
+
+  const selfOverallPreview = useMemo(() => {
+    const vals = RADAR_STAT_KEYS.map((k) => parsedSelfSkills[k]);
+    if (vals.some((v) => v === null)) return null;
+    return computeOverallFromSkills({
+      attack: parsedSelfSkills.attack!,
+      technique: parsedSelfSkills.technique!,
+      stamina: parsedSelfSkills.stamina!,
+      defense: parsedSelfSkills.defense!,
+      speed: parsedSelfSkills.speed!,
+      physics: parsedSelfSkills.physics!,
+    });
+  }, [parsedSelfSkills]);
 
   const [pendingPhotoPreview, setPendingPhotoPreview] = useState<string>(
     photoSubmission?.pendingPhotoData || ''
@@ -174,10 +218,27 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
   }, [profile?.photoStatus, profile?.pitchSkinTone]);
 
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
-  const [cropperSourceUrl, setCropperSourceUrl] = useState<string | null>(null);
+  const [cropperState, setCropperState] = useState<{
+    profileSrc: string;
+    fieldSrc: string;
+    activePanel: 'profile' | 'field';
+  } | null>(null);
   const [photoSaveError, setPhotoSaveError] = useState<string | null>(null);
 
-  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const effectivePhotoStatus = profile?.photoStatus || 'none';
+  const displayAvatar =
+    effectivePhotoStatus === 'approved' && !photoDirty
+      ? profile?.approvedPhotoUrl || pendingPhotoPreview || ''
+      : pendingPhotoPreview || profile?.approvedPhotoUrl || '';
+  const displayPitchAvatar =
+    effectivePhotoStatus === 'approved' && !photoDirty
+      ? profile?.approvedPitchPhotoUrl || pendingPitchPhotoPreview || ''
+      : pendingPitchPhotoPreview || profile?.approvedPitchPhotoUrl || '';
+
+  const handlePhotoChange = (
+    e: React.ChangeEvent<HTMLInputElement>,
+    slot: 'profile' | 'field'
+  ) => {
     const file = e.target.files?.[0];
     // Reset input value so re-selecting the same image still triggers onChange
     e.target.value = '';
@@ -189,7 +250,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     reader.onerror = () => setError('Could not read the selected image file.');
     reader.onload = () => {
       if (typeof reader.result === 'string') {
-        setCropperSourceUrl(reader.result);
+        setCropperState({
+          profileSrc: slot === 'profile' ? reader.result : displayAvatar,
+          fieldSrc: slot === 'field' ? reader.result : displayPitchAvatar,
+          activePanel: slot,
+        });
       } else {
         setError('Invalid image file.');
       }
@@ -207,32 +272,62 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     setSuccessMsg(null);
     setUploadingPhoto(true);
     try {
-      setPendingPhotoPreview(profilePhotoDataUrl);
-      setPendingPitchPhotoPreview(pitchPhotoDataUrl);
+      const nextProfilePhoto = profilePhotoDataUrl || pendingPhotoPreview;
+      const nextPitchPhoto = pitchPhotoDataUrl || pendingPitchPhotoPreview;
+      if (profilePhotoDataUrl) setPendingPhotoPreview(profilePhotoDataUrl);
+      if (pitchPhotoDataUrl) setPendingPitchPhotoPreview(pitchPhotoDataUrl);
       setPendingSkinTone(skinTone);
 
       if (profile) {
+        const finalProfileData =
+          profilePhotoDataUrl || pendingPhotoPreview || profile.approvedPhotoUrl || pitchPhotoDataUrl;
+        const finalPitchData =
+          pitchPhotoDataUrl ||
+          pendingPitchPhotoPreview ||
+          profile.approvedPitchPhotoUrl ||
+          finalProfileData;
         const batch = writeBatch(db);
-        batch.set(doc(db, 'player_photos', user.uid), {
-          uid: user.uid,
-          pendingPhotoData: profilePhotoDataUrl,
-          pendingPitchPhotoData: pitchPhotoDataUrl,
-          pitchSkinTone: skinTone,
-          status: 'pending',
-          rejectionReason: '',
-          submittedAt: serverTimestamp(),
-        });
-        batch.update(doc(db, 'players', user.uid), {
-          photoStatus: 'pending',
-          updatedAt: serverTimestamp(),
-        });
-        await batch.commit();
-        setPhotoDirty(false);
-        setSuccessMsg('Photo saved and sent to admin approval queue.');
+        if (profile.role === 'admin') {
+          batch.update(doc(db, 'players', user.uid), {
+            approvedPhotoUrl: finalProfileData,
+            approvedPitchPhotoUrl: finalPitchData,
+            pitchSkinTone: skinTone,
+            photoStatus: 'approved',
+            updatedAt: serverTimestamp(),
+          });
+          if (photoSubmission && photoSubmission.status === 'pending') {
+            batch.update(doc(db, 'player_photos', user.uid), {
+              status: 'approved',
+              rejectionReason: '',
+            });
+          }
+          await batch.commit();
+          setPhotoDirty(false);
+          setSuccessMsg('Photos saved and updated across your profile and pitch view.');
+        } else {
+          batch.set(doc(db, 'player_photos', user.uid), {
+            uid: user.uid,
+            pendingPhotoData: finalProfileData,
+            pendingPitchPhotoData: finalPitchData,
+            pitchSkinTone: skinTone,
+            status: 'pending',
+            rejectionReason: '',
+            submittedAt: serverTimestamp(),
+          });
+          batch.update(doc(db, 'players', user.uid), {
+            photoStatus: 'pending',
+            updatedAt: serverTimestamp(),
+          });
+          await batch.commit();
+          setPhotoDirty(false);
+          setSuccessMsg('Photos saved and sent to admin approval queue.');
+        }
       } else {
-        setPhotoDirty(true);
+        if (nextProfilePhoto || nextPitchPhoto) {
+          setPhotoDirty(true);
+        }
       }
-      setCropperSourceUrl(null);
+      setCropperState(null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to upload photo.';
       setPhotoSaveError(msg);
@@ -262,6 +357,16 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     if (new Set([pos1, pos2, pos3]).size < 3) {
       setError('Please choose 3 distinct favorite positions.');
       return;
+    }
+
+    if (!profile) {
+      for (const key of RADAR_STAT_KEYS) {
+        const val = parsedSelfSkills[key];
+        if (val === null || val < 0 || val > 100) {
+          setError(`Please enter your ${RADAR_STAT_META[key].label} skill level (0–100).`);
+          return;
+        }
+      }
     }
 
     const cleanUsername = username.trim().toLowerCase();
@@ -295,6 +400,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       const batch = writeBatch(db);
 
       if (!profile) {
+        const initialSkills = {
+          attack: parsedSelfSkills.attack!,
+          technique: parsedSelfSkills.technique!,
+          stamina: parsedSelfSkills.stamina!,
+          defense: parsedSelfSkills.defense!,
+          speed: parsedSelfSkills.speed!,
+          physics: parsedSelfSkills.physics!,
+        };
         batch.set(doc(db, 'players', user.uid), {
           uid: user.uid,
           firstName: firstName.trim().slice(0, 60),
@@ -302,6 +415,10 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           ...(cleanUsername ? { username: cleanUsername } : {}),
           age: computedAge,
           favoritePositions: [pos1, pos2, pos3],
+          selfSkills: {
+            ...initialSkills,
+            overall: computeOverallFromSkills(initialSkills),
+          },
           photoStatus: photoDirty ? 'pending' : 'none',
           approvedPhotoUrl: '',
           role: isBootstrapAdmin ? 'admin' : 'player',
@@ -330,11 +447,13 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         updatedAt: serverTimestamp(),
       });
 
-      if (photoDirty && pendingPhotoPreview) {
+      if (photoDirty && (pendingPhotoPreview || pendingPitchPhotoPreview)) {
+        const finalProfileData = pendingPhotoPreview || pendingPitchPhotoPreview;
+        const finalPitchData = pendingPitchPhotoPreview || pendingPhotoPreview;
         batch.set(doc(db, 'player_photos', user.uid), {
           uid: user.uid,
-          pendingPhotoData: pendingPhotoPreview,
-          pendingPitchPhotoData: pendingPitchPhotoPreview || pendingPhotoPreview,
+          pendingPhotoData: finalProfileData,
+          pendingPitchPhotoData: finalPitchData,
           pitchSkinTone: pendingSkinTone,
           status: 'pending',
           rejectionReason: '',
@@ -578,11 +697,8 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
     }
   };
 
-  const effectivePhotoStatus = profile?.photoStatus || 'none';
-  const displayAvatar =
-    effectivePhotoStatus === 'approved' && !photoDirty
-      ? profile?.approvedPhotoUrl || pendingPhotoPreview || ''
-      : pendingPhotoPreview || profile?.approvedPhotoUrl || '';
+  const hasProfilePhoto = Boolean(displayAvatar);
+  const hasSportPhoto = Boolean(displayPitchAvatar);
 
   return (
     <div className="max-w-3xl mx-auto space-y-5">
@@ -630,24 +746,26 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
       {effectivePhotoStatus !== 'approved' && (
         <div
           className={`px-3.5 py-2.5 rounded-xl border flex items-center gap-2.5 text-xs ${
-            photoDirty && pendingPhotoPreview
+            photoDirty && hasProfilePhoto && hasSportPhoto
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
               : 'bg-amber-50 border-amber-200 text-amber-900'
           }`}
         >
-          {photoDirty && pendingPhotoPreview ? (
+          {photoDirty && hasProfilePhoto && hasSportPhoto ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
           ) : (
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           )}
           <span>
-            {photoDirty && pendingPhotoPreview
-              ? 'Photo ready — click Complete below to save your profile.'
-              : effectivePhotoStatus === 'pending'
-                ? 'Photo pending admin approval.'
-                : effectivePhotoStatus === 'rejected'
-                  ? `Photo declined${photoSubmission?.rejectionReason ? `: ${photoSubmission.rejectionReason}` : '.'}`
-                  : 'Profile photo missing.'}
+            {photoDirty && hasProfilePhoto && hasSportPhoto
+              ? 'Both photos ready — click Complete below to save your profile.'
+              : photoDirty && (hasProfilePhoto || hasSportPhoto)
+                ? `1 of 2 photos ready — please also upload your ${hasProfilePhoto ? 'Sport photo' : 'Profile photo'}.`
+                : effectivePhotoStatus === 'pending'
+                  ? 'Photos pending admin approval.'
+                  : effectivePhotoStatus === 'rejected'
+                    ? `Photos declined${photoSubmission?.rejectionReason ? `: ${photoSubmission.rejectionReason}` : '.'}`
+                    : 'Please upload 2 photos below: a Profile photo (can be formal) and a Sport photo for the field.'}
           </span>
         </div>
       )}
@@ -721,6 +839,14 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                 </h2>
                 <div className="text-xs text-slate-500 flex flex-wrap items-center gap-2 mt-0.5 capitalize">
                   <span>{profile.role}</span>
+                  {isPlayerTechnicalCommittee(profile) && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-sky-700 font-semibold normal-case">
+                        Technical Committee
+                      </span>
+                    </>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span className="font-mono-tabular">Age {profile.age}</span>
                   <span aria-hidden="true">·</span>
@@ -731,25 +857,46 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
 
             <div className="flex items-center gap-1.5 shrink-0">
               <label
-                title="Upload photo"
-                className="p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 cursor-pointer transition-colors"
+                title="Upload profile photo (formal)"
+                className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
-                <Camera className="w-4 h-4 text-emerald-700" />
+                <Camera className="w-3.5 h-3.5 text-emerald-700" />
+                <span className="hidden sm:inline">Profile</span>
                 <input
                   type="file"
                   accept="image/*"
                   disabled={uploadingPhoto}
-                  onChange={handlePhotoChange}
+                  onChange={(e) => handlePhotoChange(e, 'profile')}
                   className="hidden"
                 />
               </label>
-              {displayAvatar && (
+              <label
+                title="Upload sport photo (field)"
+                className="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <Camera className="w-3.5 h-3.5 text-sky-700" />
+                <span className="hidden sm:inline">Sport</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  disabled={uploadingPhoto}
+                  onChange={(e) => handlePhotoChange(e, 'field')}
+                  className="hidden"
+                />
+              </label>
+              {(displayAvatar || displayPitchAvatar) && (
                 <button
                   type="button"
                   disabled={uploadingPhoto}
-                  onClick={() => setCropperSourceUrl(displayAvatar)}
-                  title="Crop & zoom photo"
-                  aria-label="Crop and zoom photo"
+                  onClick={() =>
+                    setCropperState({
+                      profileSrc: displayAvatar,
+                      fieldSrc: displayPitchAvatar,
+                      activePanel: displayAvatar ? 'profile' : 'field',
+                    })
+                  }
+                  title="Crop & adjust both photos"
+                  aria-label="Crop and adjust both photos"
                   className="p-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 transition-colors disabled:opacity-50"
                 >
                   <Crop className="w-4 h-4" />
@@ -792,22 +939,11 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
         </div>
       ) : (
         <form onSubmit={handleSaveProfile} className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-6">
-          {/* Photo Section */}
-          <div className="flex items-center justify-between gap-4 pb-5 border-b border-slate-100">
-            <div className="flex items-center gap-4">
-              <div className="relative w-16 h-16 rounded-full bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
-                {displayAvatar ? (
-                  <img
-                    src={displayAvatar}
-                    alt="Player portrait preview"
-                    className="w-full h-full object-cover"
-                  />
-                ) : (
-                  <UserIcon className="w-7 h-7 text-slate-400" />
-                )}
-              </div>
-              <div className="space-y-1">
-                <h2 className="text-sm font-semibold text-slate-900">Photo</h2>
+          {/* 2-Photo Upload Section: Profile (formal) + Sport (field) */}
+          <div className="space-y-3 pb-5 border-b border-slate-100">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">Photos (2)</h2>
                 {effectivePhotoStatus === 'approved' && !photoDirty && (
                   <span className="inline-flex items-center gap-1 text-xs font-medium text-emerald-700">
                     <CheckCircle2 className="w-3.5 h-3.5" /> Approved
@@ -819,29 +955,89 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
                   </span>
                 )}
               </div>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <label
-                title="Upload photo"
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer transition-colors"
-              >
-                <Camera className="w-4 h-4 text-emerald-700" />
-                {uploadingPhoto ? '...' : 'Upload'}
-                <input type="file" accept="image/*" disabled={uploadingPhoto} onChange={handlePhotoChange} className="hidden" />
-              </label>
-              {displayAvatar && (
+              {(displayAvatar || displayPitchAvatar) && (
                 <button
                   type="button"
                   disabled={uploadingPhoto}
-                  onClick={() => setCropperSourceUrl(displayAvatar)}
-                  title="Crop & zoom"
-                  aria-label="Crop and zoom photo"
-                  className="p-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 transition-colors disabled:opacity-50"
+                  onClick={() =>
+                    setCropperState({
+                      profileSrc: displayAvatar,
+                      fieldSrc: displayPitchAvatar,
+                      activePanel: displayAvatar ? 'profile' : 'field',
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 transition-colors disabled:opacity-50"
                 >
-                  <Crop className="w-4 h-4" />
+                  <Crop className="w-3.5 h-3.5" />
+                  Adjust Both
                 </button>
               )}
+            </div>
+
+            <div className="grid sm:grid-cols-2 gap-3">
+              {/* Slot 1: Profile Photo (can be formal) */}
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/60">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-full bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+                    {displayAvatar ? (
+                      <img
+                        src={displayAvatar}
+                        alt="Profile photo preview"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <UserIcon className="w-5 h-5 text-slate-400" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">1. Profile Photo</div>
+                    <div className="text-[11px] text-slate-500">Can be formal</div>
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer shrink-0 transition-colors">
+                  <Camera className="w-3.5 h-3.5 text-emerald-700" />
+                  {uploadingPhoto ? '...' : displayAvatar ? 'Change' : 'Upload'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={uploadingPhoto}
+                    onChange={(e) => handlePhotoChange(e, 'profile')}
+                    className="hidden"
+                  />
+                </label>
+              </div>
+
+              {/* Slot 2: Sport Photo (sport theme for field) */}
+              <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 bg-slate-50/60">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-12 h-12 rounded-lg pitch-stripes border border-slate-200 overflow-hidden flex items-end justify-center shrink-0">
+                    {displayPitchAvatar ? (
+                      <img
+                        src={displayPitchAvatar}
+                        alt="Sport field photo preview"
+                        className="w-full h-full object-contain object-bottom"
+                      />
+                    ) : (
+                      <UserIcon className="w-5 h-5 text-white/75 mb-3" />
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-slate-900">2. Sport Photo</div>
+                    <div className="text-[11px] text-slate-500">Sport-themed for field</div>
+                  </div>
+                </div>
+                <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-800 cursor-pointer shrink-0 transition-colors">
+                  <Camera className="w-3.5 h-3.5 text-sky-700" />
+                  {uploadingPhoto ? '...' : displayPitchAvatar ? 'Change' : 'Upload'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={uploadingPhoto}
+                    onChange={(e) => handlePhotoChange(e, 'field')}
+                    className="hidden"
+                  />
+                </label>
+              </div>
             </div>
           </div>
 
@@ -957,6 +1153,86 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
               ))}
             </div>
           </div>
+
+          {/* Initial Self-Assessed 6 Skill Levels (Onboarding Only — Locked After Registration) */}
+          {!profile && (
+            <div className="space-y-3 pt-4 border-t border-slate-100">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-xs font-semibold text-slate-800">
+                    Your 6 Skill Levels (0–100) *
+                  </h3>
+                  <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1">
+                    <Lock className="w-3 h-3 text-slate-400 shrink-0" />
+                    <span>
+                      Overall is calculated automatically as the average. Player cards are locked after registration and updated by the Technical Committee.
+                    </span>
+                  </p>
+                </div>
+                <div className="px-3 py-1.5 rounded-lg bg-slate-900 text-white flex items-center gap-2 shrink-0">
+                  <span className="text-[10px] font-bold uppercase tracking-wider text-slate-300">
+                    Overall (Avg)
+                  </span>
+                  <span className="font-mono-tabular text-base font-extrabold text-emerald-400">
+                    {selfOverallPreview !== null ? selfOverallPreview : '—'}
+                  </span>
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                {RADAR_STAT_KEYS.map((key) => {
+                  const meta = RADAR_STAT_META[key];
+                  const valNum = parsedSelfSkills[key];
+                  return (
+                    <div
+                      key={key}
+                      className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-2"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor={`self-skill-${key}`}
+                          className="text-xs font-semibold text-slate-800"
+                        >
+                          {meta.label}{' '}
+                          <span className="font-mono-tabular text-[10px] font-bold text-slate-400">
+                            {meta.short}
+                          </span>
+                        </label>
+                        <input
+                          id={`self-skill-${key}`}
+                          type="number"
+                          required
+                          min={0}
+                          max={100}
+                          step={1}
+                          value={selfSkillStrs[key]}
+                          onChange={(e) => {
+                            const next = e.target.value;
+                            if (next === '' || (/^\d{0,3}$/.test(next) && Number(next) <= 100)) {
+                              setSelfSkillStrs((prev) => ({ ...prev, [key]: next }));
+                            }
+                          }}
+                          className="w-14 px-2 py-1 rounded-md border border-slate-300 bg-white text-xs font-mono-tabular font-bold text-center text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                        />
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        value={valNum ?? 60}
+                        aria-label={`${meta.label} skill level`}
+                        onChange={(e) =>
+                          setSelfSkillStrs((prev) => ({ ...prev, [key]: e.target.value }))
+                        }
+                        className="w-full accent-emerald-700 cursor-pointer"
+                      />
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
             {!isOnboarding && (
@@ -1342,19 +1618,21 @@ export const ProfileView: React.FC<ProfileViewProps> = ({
           })()}
         </div>
       )}
-      {/* Interactive Circular Photo Crop & Zoom Modal */}
-      {cropperSourceUrl && (
+      {/* Interactive Dual-Photo Crop & Zoom Modal (Left = Profile, Right = Field/Sport) */}
+      {cropperState && (
         <CircularPhotoCropper
-          key={cropperSourceUrl}
-          imageSrc={cropperSourceUrl}
+          key={`${cropperState.activePanel}_${cropperState.profileSrc.slice(-16)}_${cropperState.fieldSrc.slice(-16)}`}
+          profileImageSrc={cropperState.profileSrc}
+          fieldImageSrc={cropperState.fieldSrc}
+          initialActivePanel={cropperState.activePanel}
           busy={uploadingPhoto}
-          confirmLabel={profile ? 'Save & Upload Photo' : 'Apply Photo'}
+          confirmLabel={profile ? 'Save & Upload Photos' : 'Apply Photos'}
           initialSkinTone={pendingSkinTone || undefined}
           externalError={photoSaveError}
           onCancel={() => {
             if (!uploadingPhoto) {
               setPhotoSaveError(null);
-              setCropperSourceUrl(null);
+              setCropperState(null);
             }
           }}
           onConfirm={handleConfirmCroppedPhoto}

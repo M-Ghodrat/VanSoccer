@@ -985,80 +985,85 @@ const PitchPlayerJersey: React.FC<PitchPlayerJerseyProps> = ({
           </span>
         )}
 
-        {/* Goal scorer ball icon(s) at top-right */}
-        {goals > 0 && (
-          <span
-            title={`${goals} ${goals === 1 ? 'goal' : 'goals'}`}
-            className="absolute -top-1 -right-2 z-40 inline-flex items-center gap-[1px] pointer-events-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.75)]"
-          >
-            {goals <= 4 ? (
-              Array.from({ length: goals }).map((_, i) => (
-                <SoccerBallIcon
-                  key={i}
-                  className={compact ? 'w-3 h-3' : 'w-3.5 h-3.5'}
-                />
-              ))
-            ) : (
-              <span className="inline-flex items-center gap-0.5 px-1 py-[1px] rounded-full bg-slate-950/90 text-white text-[8px] font-mono-tabular font-bold border border-white/70">
-                <SoccerBallIcon className="w-2.5 h-2.5" />
-                ×{goals}
-              </span>
-            )}
-          </span>
-        )}
       </div>
 
-      {/* Broadcast White Nameplate + Skill Badge + Horizontal Stamina Bar */}
-      <div className="relative -mt-[2px] z-40 inline-flex flex-col items-stretch pointer-events-none">
-        <div className="relative flex items-center justify-center">
-          <div
-            className={`flex items-center rounded-[3px] bg-white text-slate-950 shadow-[0_2px_7px_rgba(0,0,0,0.5)] overflow-hidden transition-shadow ${
-              highlighted ? 'ring-2 ring-emerald-400' : ''
-            }`}
-          >
-            {/* Compact Integrated Position Cap */}
-            <span
-              title={`Position: ${position}`}
-              className={`font-mono-tabular font-extrabold uppercase leading-none tracking-tight ${palette.bg} ${palette.text} ${
-                compact ? 'px-1 py-[1.5px] text-[7px]' : 'px-1 py-[2px] text-[8px]'
+      {/* Broadcast White Nameplate + Goal Scorer Balls + Skill Badge + Horizontal Stamina Bar */}
+      <div className="relative -mt-[2px] z-40 inline-flex flex-col items-center pointer-events-none">
+        <div className="relative flex items-center justify-center gap-0.5">
+          <div className="relative flex items-center">
+            <div
+              className={`flex items-center rounded-[3px] bg-white text-slate-950 shadow-[0_2px_7px_rgba(0,0,0,0.5)] overflow-hidden transition-shadow ${
+                highlighted ? 'ring-2 ring-emerald-400' : ''
               }`}
             >
-              {position}
-            </span>
+              {/* Compact Integrated Position Cap */}
+              <span
+                title={`Position: ${position}`}
+                className={`font-mono-tabular font-extrabold uppercase leading-none tracking-tight ${palette.bg} ${palette.text} ${
+                  compact ? 'px-1 py-[1.5px] text-[7px]' : 'px-1 py-[2px] text-[8px]'
+                }`}
+              >
+                {position}
+              </span>
 
-            {/* Bold Uppercase Broadcast Nameplate Text */}
-            <span
-              className={`font-extrabold uppercase tracking-tight leading-none whitespace-nowrap flex items-baseline gap-0.5 ${
-                compact
-                  ? `py-[1.5px] pl-1 text-[7.5px] ${showRatings ? 'pr-3' : 'pr-1.5'}`
-                  : `py-[2px] pl-1 text-[8.5px] ${showRatings ? 'pr-3.5' : 'pr-1.5'}`
-              }`}
-            >
-              <span>{displayName}</span>
-              {typeof age === 'number' && !compact && (
-                <span className="text-[7.5px] font-mono-tabular font-semibold text-slate-500">
-                  {age}
-                </span>
-              )}
-              {transferLabel && (
-                <span className="text-[7.5px] font-bold text-emerald-700 normal-case">
-                  {transferLabel}
-                </span>
-              )}
-            </span>
+              {/* Bold Uppercase Broadcast Nameplate Text */}
+              <span
+                className={`font-extrabold uppercase tracking-tight leading-none whitespace-nowrap flex items-baseline gap-0.5 ${
+                  compact
+                    ? `py-[1.5px] pl-1 text-[7.5px] ${showRatings ? 'pr-3' : 'pr-1.5'}`
+                    : `py-[2px] pl-1 text-[8.5px] ${showRatings ? 'pr-3.5' : 'pr-1.5'}`
+                }`}
+              >
+                <span>{displayName}</span>
+                {typeof age === 'number' && !compact && (
+                  <span className="text-[7.5px] font-mono-tabular font-semibold text-slate-500">
+                    {age}
+                  </span>
+                )}
+                {transferLabel && (
+                  <span className="text-[7.5px] font-bold text-emerald-700 normal-case">
+                    {transferLabel}
+                  </span>
+                )}
+              </span>
+            </div>
+
+            {/* Circular Skill Arrow Badge Overlapping Right Edge */}
+            {showRatings && (
+              <span className="absolute -right-2.5 top-1/2 -translate-y-1/2 z-40 pointer-events-none">
+                <SkillArrowBadge
+                  skill={skill}
+                  size="sm"
+                  variant="pitch"
+                  thresholds={skillArrowThresholds}
+                  kitColor={color}
+                  teamIndex={teamIndex}
+                />
+              </span>
+            )}
           </div>
 
-          {/* Circular Skill Arrow Badge Overlapping Right Edge */}
-          {showRatings && (
-            <span className="absolute -right-2.5 top-1/2 -translate-y-1/2 z-40 pointer-events-none">
-              <SkillArrowBadge
-                skill={skill}
-                size="sm"
-                variant="pitch"
-                thresholds={skillArrowThresholds}
-                kitColor={color}
-                teamIndex={teamIndex}
-              />
+          {/* Goal scorer ball icon(s) on the side of the player's name */}
+          {goals > 0 && (
+            <span
+              title={`${goals} ${goals === 1 ? 'goal' : 'goals'}`}
+              className={`inline-flex items-center gap-[1px] shrink-0 pointer-events-none drop-shadow-[0_1px_2px_rgba(0,0,0,0.85)] ${
+                showRatings ? 'ml-2.5' : ''
+              }`}
+            >
+              {goals <= 4 ? (
+                Array.from({ length: goals }).map((_, i) => (
+                  <SoccerBallIcon
+                    key={i}
+                    className={compact ? 'w-2.5 h-2.5' : 'w-3 h-3'}
+                  />
+                ))
+              ) : (
+                <span className="inline-flex items-center gap-0.5 px-1 py-[1px] rounded-full bg-slate-950/90 text-white text-[8px] font-mono-tabular font-bold border border-white/70">
+                  <SoccerBallIcon className="w-2.5 h-2.5" />
+                  ×{goals}
+                </span>
+              )}
             </span>
           )}
         </div>

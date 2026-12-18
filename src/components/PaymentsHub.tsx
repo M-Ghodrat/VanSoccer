@@ -16,7 +16,9 @@ import {
   LogOut,
   Mail,
   Paperclip,
+  Pencil,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Trash2,
@@ -32,7 +34,21 @@ import {
   PlayerProfile,
   TeamFormation,
 } from '../types';
-import { formatMatchDisplayTitle, getMonthKey, partitionAttendingVotes } from '../utils/clubUtils';
+import {
+  DEFAULT_MONTHLY_FEE,
+  formatMatchDisplayTitle,
+  getMonthKey,
+  partitionAttendingVotes,
+} from '../utils/clubUtils';
+import {
+  computeRollingPaymentPlan,
+  formatMonthKeyCompact,
+  formatMonthKeyShort,
+  formatMonthRangeSummary,
+  MAX_ROLLOVER_MONTHS,
+  RollingPaymentPlan,
+  RollingStartPreference,
+} from '../utils/paymentRollover';
 import {
   ALLOWED_GMAIL_SENDER,
   clearGmailAccessToken,
@@ -66,6 +82,9 @@ interface PaymentsHubProps {
   activeMatch: DropInMatch | null;
   votes: MatchVote[];
   maxPlayers: number;
+  clubMonthlyFee?: number;
+  initialEmailReceipts?: ExtractedEmailPayment[];
+  onEmailReceiptsSynced?: (receipts: ExtractedEmailPayment[]) => void;
 }
 
 type PaymentsSection = 'ledger' | 'receipts';
@@ -73,11 +92,23 @@ type ReceiptFilterScope = 'payments' | 'all';
 
 interface ReceiptRowOverride {
   selectedUid?: string;
+  startPreference?: RollingStartPreference;
   startMonthKey?: string;
   monthCount?: number;
   rememberAlias?: boolean;
   checked?: boolean;
   autoConfirmed?: boolean;
+}
+
+interface EditingLedgerPaymentState {
+  originalUid: string;
+  originalMonthKey: string;
+  targetUid: string;
+  targetMonthKey: string;
+  amountInput: string;
+  source: 'manual' | 'gmail';
+  gmailMessageId: string;
+  receiptDateIso: string;
 }
 
 interface ActiveProofState {
@@ -89,19 +120,7 @@ interface ActiveProofState {
   matchedPlayerName?: string;
 }
 
-function addMonths(monthKey: string, count: number): string[] {
-  const [yrStr, moStr] = monthKey.split('-');
-  const yr = Number(yrStr);
-  const mo = Number(moStr);
-  if (!yr || !mo) return [getMonthKey()];
-  const result: string[] = [];
-  const safeCount = Math.max(1, Math.min(6, count));
-  for (let i = 0; i < safeCount; i++) {
-    const d = new Date(yr, mo - 1 + i, 1);
-    result.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`);
-  }
-  return result;
-}
+const ROLLOVER_MONTH_COUNTS = Array.from({ length: MAX_ROLLOVER_MONTHS }, (_, i) => i + 1);
 
 function formatCurrency(amount: number | null, currency = 'CAD'): string {
   if (amount === null) return '—';
@@ -152,8 +171,15 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
   activeMatch,
   votes,
   maxPlayers,
+  clubMonthlyFee = DEFAULT_MONTHLY_FEE,
+  initialEmailReceipts = [],
+  onEmailReceiptsSynced,
 }) => {
   const currentMonthKey = getMonthKey();
+  const normalizedClubFee =
+    Number.isFinite(clubMonthlyFee) && clubMonthlyFee >= 1 && clubMonthlyFee <= 1000
+      ? clubMonthlyFee
+      : DEFAULT_MONTHLY_FEE;
 
   const [section, setSection] = useState<PaymentsSection>('ledger');
   const [error, setError] = useState<string | null>(null);
@@ -168,6 +194,21 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
   const [detailMonth, setDetailMonth] = useState<string>('all');
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
 
+  // Manual rolling payment calculator state (inside expanded member drawer)
+  const [manualAmountInput, setManualAmountInput] = useState<string>(() =>
+    String(normalizedClubFee)
+  );
+  const [manualStartPref, setManualStartPref] = useState<RollingStartPreference>('current');
+  const [manualStartOverride, setManualStartOverride] = useState<string>('');
+  const [manualCountOverride, setManualCountOverride] = useState<number | null>(null);
+  const [manualCustomMonths, setManualCustomMonths] = useState<string[] | null>(null);
+  const [savingManualBatch, setSavingManualBatch] = useState(false);
+
+  // Modify confirmed payment state (Club Ledger)
+  const [editingLedgerPayment, setEditingLedgerPayment] =
+    useState<EditingLedgerPaymentState | null>(null);
+  const [savingLedgerEdit, setSavingLedgerEdit] = useState(false);
+
   // Gmail Receipts state
   const [accessToken, setAccessToken] = useState<string | null>(() => getGmailAccessToken());
   const [connecting, setConnecting] = useState(false);
@@ -177,17 +218,32 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
   const [receiptServerQuery, setReceiptServerQuery] = useState('');
   const [showReceiptSearch, setShowReceiptSearch] = useState(false);
   const [showReceiptSettings, setShowReceiptSettings] = useState(false);
-  const [monthlyFee, setMonthlyFee] = useState<number>(25);
+  const [monthlyFee, setMonthlyFee] = useState<number>(normalizedClubFee);
   const [autoConfirmExact, setAutoConfirmExact] = useState<boolean>(false);
 
-  const [extractedReceipts, setExtractedReceipts] = useState<ExtractedEmailPayment[]>([]);
+  useEffect(() => {
+    setMonthlyFee(normalizedClubFee);
+  }, [normalizedClubFee]);
+
+  const [extractedReceipts, setExtractedReceipts] = useState<ExtractedEmailPayment[]>(
+    () => initialEmailReceipts
+  );
   const [nextPageToken, setNextPageToken] = useState<string | null>(null);
   const [loadingReceipts, setLoadingReceipts] = useState(false);
   const [loadingMoreReceipts, setLoadingMoreReceipts] = useState(false);
   const [rowOverrides, setRowOverrides] = useState<Record<string, ReceiptRowOverride>>({});
   const [confirming, setConfirming] = useState(false);
+  const [editingReceiptId, setEditingReceiptId] = useState<string | null>(null);
+  const [savingReceiptEdit, setSavingReceiptEdit] = useState(false);
   const [showAliases, setShowAliases] = useState(false);
   const [deletingAliasId, setDeletingAliasId] = useState<string | null>(null);
+
+  // Keep extractedReceipts in sync with background-polled receipts from App.tsx when not filtering server-side
+  useEffect(() => {
+    if (!receiptServerQuery && initialEmailReceipts.length > 0) {
+      setExtractedReceipts(initialEmailReceipts);
+    }
+  }, [initialEmailReceipts, receiptServerQuery]);
 
   // Shared Proof Email Inspector state (works from BOTH Club Ledger and Email Receipts)
   const [activeProof, setActiveProof] = useState<ActiveProofState | null>(null);
@@ -202,6 +258,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
         setExtractedReceipts([]);
         setNextPageToken(null);
         setRowOverrides({});
+        setEditingReceiptId(null);
         setActiveProof(null);
       }
     });
@@ -227,7 +284,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
     const d = new Date();
     d.setDate(1);
     d.setMonth(d.getMonth() - 12);
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 37; i++) {
       const yr = d.getFullYear();
       const mo = String(d.getMonth() + 1).padStart(2, '0');
       list.push(`${yr}-${mo}`);
@@ -249,6 +306,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
       String(Number(currentYearStr) - 1),
       currentYearStr,
       String(Number(currentYearStr) + 1),
+      String(Number(currentYearStr) + 2),
     ]);
     for (const mk of allKnownMonths) {
       const y = mk.slice(0, 4);
@@ -304,12 +362,27 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
     return set;
   }, [payments]);
 
+  const confirmedPaymentsByMessageId = useMemo(() => {
+    const map = new Map<string, ClubPayment[]>();
+    for (const pay of payments) {
+      if (!pay.paid || !pay.gmailMessageId) continue;
+      const list = map.get(pay.gmailMessageId) || [];
+      list.push(pay);
+      map.set(pay.gmailMessageId, list);
+    }
+    for (const [msgId, list] of map.entries()) {
+      list.sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+      map.set(msgId, list);
+    }
+    return map;
+  }, [payments]);
+
   const loadedEmailById = useMemo(
     () => new Map(extractedReceipts.map((r) => [r.messageId, r])),
     [extractedReceipts]
   );
 
-  // Build enriched receipt rows (combining extracted email info + roster match + manager edits)
+  // Build enriched receipt rows (combining extracted email info + roster match + rolling plan + manager overrides)
   const receiptRows = useMemo(() => {
     return extractedReceipts.map((item) => {
       const match = matchReceiptToPlayer(
@@ -335,20 +408,57 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
         paymentAliases
       );
 
-      const override = rowOverrides[item.messageId] || {};
-      const selectedUid = override.selectedUid !== undefined ? override.selectedUid : match.uid;
-      const startMonthKey =
-        override.startMonthKey || item.suggestedMonthKeys[0] || currentMonthKey;
-      const monthCount =
-        override.monthCount !== undefined
-          ? override.monthCount
-          : Math.max(1, Math.min(6, item.suggestedMonthKeys.length || 1));
+      const confirmedRecords = confirmedPaymentsByMessageId.get(item.messageId) || [];
+      const confirmedUid = confirmedRecords[0]?.uid || '';
+      const confirmedMonths = confirmedRecords.map((c) => c.monthKey);
+      const isEditing = editingReceiptId === item.messageId;
 
-      const targetMonths = addMonths(startMonthKey, monthCount);
+      const override = rowOverrides[item.messageId] || {};
+      const selectedUid =
+        override.selectedUid !== undefined ? override.selectedUid : confirmedUid || match.uid;
+      const startPreference: RollingStartPreference = override.startPreference ?? 'current';
+
+      // When modifying an already-confirmed receipt, exclude its own existing paid months
+      // from paidKeySet so rolling recalculation & start-month edits treat those slots as free.
+      let effectivePaidKeySet = paidKeySet;
+      if (isEditing && confirmedRecords.length > 0) {
+        effectivePaidKeySet = new Set(paidKeySet);
+        for (const rec of confirmedRecords) {
+          effectivePaidKeySet.delete(`${rec.uid}_${rec.monthKey}`);
+        }
+      }
+
+      const plan: RollingPaymentPlan = computeRollingPaymentPlan({
+        uid: selectedUid,
+        amount: item.amount,
+        monthlyFee,
+        currentMonthKey,
+        paidKeySet: effectivePaidKeySet,
+        startPreference,
+        overrideStartMonthKey: override.startMonthKey,
+        overrideMonthCount: override.monthCount,
+      });
+
+      const showConfirmedSnapshot = confirmedRecords.length > 0 && !isEditing;
+      const startMonthKey = showConfirmedSnapshot
+        ? confirmedMonths[0]
+        : plan.resolvedStartMonthKey;
+      const monthCount = showConfirmedSnapshot
+        ? confirmedMonths.length
+        : plan.resolvedMonthCount;
+      const targetMonths = showConfirmedSnapshot ? confirmedMonths : plan.targetMonths;
+      const hasManualOverride = Boolean(
+        override.startMonthKey || override.monthCount !== undefined
+      );
+
       const alreadyPaid =
         importedMessageIds.has(item.messageId) ||
         (Boolean(selectedUid) &&
+          Boolean(override.startMonthKey) &&
+          !isEditing &&
           targetMonths.every((mk) => paidKeySet.has(`${selectedUid}_${mk}`)));
+
+      const isNewEmailPayment = item.isPayment && !alreadyPaid;
 
       const checked =
         override.checked !== undefined
@@ -365,10 +475,18 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
         matchedPlayer,
         confidence: match.confidence as ReceiptMatchConfidence,
         matchReason: match.reason,
+        startPreference,
+        plan,
+        hasManualOverride,
         startMonthKey,
         monthCount,
         targetMonths,
         alreadyPaid,
+        isNewEmailPayment,
+        confirmedRecords,
+        confirmedUid,
+        confirmedMonths,
+        isEditing,
         checked,
         rememberAlias,
         autoConfirmed,
@@ -379,7 +497,10 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
     players,
     privateInfos,
     paymentAliases,
+    confirmedPaymentsByMessageId,
+    editingReceiptId,
     rowOverrides,
+    monthlyFee,
     currentMonthKey,
     importedMessageIds,
     paidKeySet,
@@ -392,9 +513,20 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
   );
 
   const pendingConfirmCount = useMemo(
-    () => receiptRows.filter((r) => r.item.isPayment && !r.alreadyPaid).length,
+    () => receiptRows.filter((r) => r.isNewEmailPayment).length,
     [receiptRows]
   );
+
+  const pendingReceiptsByUid = useMemo(() => {
+    const map = new Map<string, typeof receiptRows>();
+    for (const r of receiptRows) {
+      if (!r.isNewEmailPayment || !r.selectedUid) continue;
+      const list = map.get(r.selectedUid) || [];
+      list.push(r);
+      map.set(r.selectedUid, list);
+    }
+    return map;
+  }, [receiptRows]);
 
   const visibleReceiptRows = useMemo(() => {
     const scoped =
@@ -438,7 +570,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
       const queuedAliasIds = new Set<string>();
 
       for (const row of actionable) {
-        const months = addMonths(row.startMonthKey, row.monthCount);
+        const months = row.targetMonths.length > 0 ? row.targetMonths : [row.startMonthKey];
         const perMonthAmount =
           row.item.amount !== null && row.item.amount > 0
             ? Math.min(1000, Math.round((row.item.amount / months.length) * 100) / 100)
@@ -448,7 +580,8 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
 
         for (const mk of months) {
           const payId = `${row.selectedUid}_${mk}`;
-          if (paidKeySet.has(payId) || queuedPaymentIds.has(payId)) continue;
+          if (queuedPaymentIds.has(payId)) continue;
+          if (!row.hasManualOverride && paidKeySet.has(payId)) continue;
           queuedPaymentIds.add(payId);
 
           batch.set(
@@ -557,13 +690,18 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
           }
           return merged;
         });
+        if (!opts.append && !q) {
+          onEmailReceiptsSynced?.(parsed);
+        }
         setNextPageToken(res.nextPageToken);
 
         // Optional auto-confirmation of exact high-confidence payment matches for managers
+        // (Only auto-confirms when current month is already paid so managers still choose Current vs Next when unpaid)
         if (!opts.append && isManagerOrAdmin && autoConfirmExact) {
           const exactTargets: typeof receiptRows = [];
+          const simulatedPaid = new Set<string>(paidKeySet);
           for (const item of parsed) {
-            if (!item.isPayment) continue;
+            if (!item.isPayment || importedMessageIds.has(item.messageId)) continue;
             const match = matchReceiptToPlayer(
               {
                 messageId: item.messageId,
@@ -587,13 +725,20 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
               paymentAliases
             );
             if (match.confidence !== 'high' || !match.uid) continue;
-            const startMonthKey = item.suggestedMonthKeys[0] || currentMonthKey;
-            const monthCount = Math.max(1, Math.min(6, item.suggestedMonthKeys.length || 1));
-            const targetMonths = addMonths(startMonthKey, monthCount);
-            const alreadyPaid =
-              importedMessageIds.has(item.messageId) ||
-              targetMonths.every((mk) => paidKeySet.has(`${match.uid}_${mk}`));
-            if (alreadyPaid) continue;
+
+            const plan = computeRollingPaymentPlan({
+              uid: match.uid,
+              amount: item.amount,
+              monthlyFee,
+              currentMonthKey,
+              paidKeySet: simulatedPaid,
+              startPreference: 'next',
+            });
+            if (!plan.isCurrentMonthPaid) continue;
+
+            for (const mk of plan.targetMonths) {
+              simulatedPaid.add(`${match.uid}_${mk}`);
+            }
 
             exactTargets.push({
               item,
@@ -601,10 +746,18 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
               matchedPlayer: playersById.get(match.uid) || null,
               confidence: match.confidence,
               matchReason: match.reason,
-              startMonthKey,
-              monthCount,
-              targetMonths,
+              startPreference: 'next',
+              plan,
+              hasManualOverride: false,
+              startMonthKey: plan.resolvedStartMonthKey,
+              monthCount: plan.resolvedMonthCount,
+              targetMonths: plan.targetMonths,
               alreadyPaid: false,
+              isNewEmailPayment: true,
+              confirmedRecords: [],
+              confirmedUid: '',
+              confirmedMonths: [],
+              isEditing: false,
               checked: false,
               rememberAlias: false,
               autoConfirmed: true,
@@ -648,6 +801,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
       paidKeySet,
       playersById,
       commitReceiptsToFirestore,
+      onEmailReceiptsSynced,
     ]
   );
 
@@ -717,8 +871,9 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
           uid,
           monthKey,
           paid: nextPaid,
-          amount: Math.min(1000, Math.max(0, monthlyFee)),
+          amount: nextPaid ? Math.min(1000, Math.max(0, monthlyFee)) : 0,
           source: 'manual',
+          ...(nextPaid ? {} : { gmailMessageId: '', receiptDateIso: '' }),
           recordedBy: user.uid,
           updatedAt: serverTimestamp(),
         },
@@ -805,6 +960,68 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
     }
   };
 
+  const handleApplyManualRollingPayment = async (
+    uid: string,
+    targetMonths: string[],
+    totalAmount: number
+  ) => {
+    if (!isManagerOrAdmin || targetMonths.length === 0) return;
+    setError(null);
+    setNotice(null);
+    setSavingManualBatch(true);
+
+    try {
+      const safeTotal =
+        Number.isFinite(totalAmount) && totalAmount > 0 ? totalAmount : monthlyFee * targetMonths.length;
+      const perMonthAmount = Math.min(
+        1000,
+        Math.max(0, Math.round((safeTotal / targetMonths.length) * 100) / 100)
+      );
+
+      const batch = writeBatch(db);
+      for (const mk of targetMonths) {
+        const payId = `${uid}_${mk}`;
+        batch.set(
+          doc(db, 'payments', payId),
+          {
+            id: payId,
+            uid,
+            monthKey: mk,
+            paid: true,
+            amount: perMonthAmount,
+            source: 'manual',
+            recordedBy: user.uid,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+      await batch.commit();
+
+      const p = playersById.get(uid);
+      const memberName = p ? `${p.firstName} ${p.lastName}` : uid;
+      setManualStartOverride('');
+      setManualCountOverride(null);
+      setManualCustomMonths(null);
+      setManualStartPref('current');
+      setNotice(
+        `Applied ${formatCurrency(safeTotal)} for ${memberName} across ${
+          targetMonths.length
+        } ${targetMonths.length === 1 ? 'month' : 'months'} (${formatMonthRangeSummary(
+          targetMonths
+        )}).`
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, 'payments');
+      } catch (wrapped) {
+        setError(wrapped instanceof Error ? wrapped.message : 'Failed to apply rolling payment.');
+      }
+    } finally {
+      setSavingManualBatch(false);
+    }
+  };
+
   const handleConfirmReceipts = async (singleRow?: (typeof receiptRows)[number]) => {
     if (!isManagerOrAdmin) return;
     setError(null);
@@ -831,6 +1048,303 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
     } finally {
       setConfirming(false);
     }
+  };
+
+  // Start modifying an already-confirmed Email Receipt
+  const startEditReceipt = (row: (typeof receiptRows)[number]) => {
+    setError(null);
+    setNotice(null);
+    setRowOverrides((prev) => ({
+      ...prev,
+      [row.item.messageId]: {
+        ...prev[row.item.messageId],
+        selectedUid: row.confirmedUid || row.selectedUid,
+        startMonthKey: row.confirmedMonths[0] || row.startMonthKey,
+        monthCount: row.confirmedMonths.length || row.monthCount,
+        rememberAlias: false,
+      },
+    }));
+    setEditingReceiptId(row.item.messageId);
+  };
+
+  const cancelEditReceipt = (messageId: string) => {
+    setEditingReceiptId(null);
+    setRowOverrides((prev) => {
+      const next = { ...prev };
+      delete next[messageId];
+      return next;
+    });
+  };
+
+  // Save modifications to an already-confirmed Email Receipt (atomically reverts removed months & writes updated ones)
+  const handleSaveEditedReceipt = async (row: (typeof receiptRows)[number]) => {
+    if (!isManagerOrAdmin || !row.selectedUid) return;
+    setError(null);
+    setNotice(null);
+    setSavingReceiptEdit(true);
+
+    try {
+      const newMonths = row.targetMonths.length > 0 ? row.targetMonths : [row.startMonthKey];
+      const perMonthAmount =
+        row.item.amount !== null && row.item.amount > 0
+          ? Math.min(1000, Math.round((row.item.amount / newMonths.length) * 100) / 100)
+          : Math.min(1000, Math.max(0, monthlyFee));
+      const safeMsgId = row.item.messageId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+
+      const newTargetIds = new Set(newMonths.map((mk) => `${row.selectedUid}_${mk}`));
+      const batch = writeBatch(db);
+
+      // Clear any previously confirmed months/player slots no longer in the updated assignment
+      for (const oldRec of row.confirmedRecords) {
+        const oldId = `${oldRec.uid}_${oldRec.monthKey}`;
+        if (!newTargetIds.has(oldId)) {
+          batch.set(
+            doc(db, 'payments', oldId),
+            {
+              id: oldId,
+              uid: oldRec.uid,
+              monthKey: oldRec.monthKey,
+              paid: false,
+              amount: 0,
+              source: oldRec.source || 'gmail',
+              gmailMessageId: '',
+              receiptDateIso: '',
+              recordedBy: user.uid,
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      }
+
+      // Write updated confirmed months
+      for (const mk of newMonths) {
+        const payId = `${row.selectedUid}_${mk}`;
+        batch.set(
+          doc(db, 'payments', payId),
+          {
+            id: payId,
+            uid: row.selectedUid,
+            monthKey: mk,
+            paid: true,
+            amount: perMonthAmount,
+            recordedBy: user.uid,
+            source: 'gmail',
+            gmailMessageId: safeMsgId,
+            receiptDateIso: row.item.receivedIso.slice(0, 40),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      if (
+        row.rememberAlias &&
+        row.item.senderKey.length >= 2 &&
+        playersById.has(row.selectedUid)
+      ) {
+        const aliasId = makeAliasDocId(row.item.senderKey);
+        batch.set(doc(db, 'payment_aliases', aliasId), {
+          id: aliasId,
+          senderKey: row.item.senderKey.slice(0, 160),
+          senderLabel: row.item.senderLabel.slice(0, 160),
+          uid: row.selectedUid,
+          updatedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      await batch.commit();
+      setEditingReceiptId(null);
+      setRowOverrides((prev) => {
+        const next = { ...prev };
+        delete next[row.item.messageId];
+        return next;
+      });
+
+      const p = playersById.get(row.selectedUid);
+      const memberName = p ? `${p.firstName} ${p.lastName}` : row.selectedUid;
+      setNotice(
+        `Updated confirmed payment for ${memberName} (${formatMonthRangeSummary(newMonths)}).`
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, 'payments');
+      } catch (wrapped) {
+        setError(wrapped instanceof Error ? wrapped.message : 'Failed to update confirmed payment.');
+      }
+    } finally {
+      setSavingReceiptEdit(false);
+    }
+  };
+
+  // Undo / revert an already-confirmed Email Receipt back to unconfirmed
+  const handleUnconfirmReceipt = async (row: (typeof receiptRows)[number]) => {
+    if (!isManagerOrAdmin || row.confirmedRecords.length === 0) return;
+    setError(null);
+    setNotice(null);
+    setSavingReceiptEdit(true);
+
+    try {
+      const batch = writeBatch(db);
+      for (const oldRec of row.confirmedRecords) {
+        const oldId = `${oldRec.uid}_${oldRec.monthKey}`;
+        batch.set(
+          doc(db, 'payments', oldId),
+          {
+            id: oldId,
+            uid: oldRec.uid,
+            monthKey: oldRec.monthKey,
+            paid: false,
+            amount: 0,
+            source: oldRec.source || 'gmail',
+            gmailMessageId: '',
+            receiptDateIso: '',
+            recordedBy: user.uid,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      await batch.commit();
+      setEditingReceiptId(null);
+      setRowOverrides((prev) => {
+        const next = { ...prev };
+        delete next[row.item.messageId];
+        return next;
+      });
+      setNotice(
+        `Reverted confirmed payment (${row.confirmedRecords.length} ${
+          row.confirmedRecords.length === 1 ? 'month' : 'months'
+        }) back to unconfirmed.`
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, 'payments');
+      } catch (wrapped) {
+        setError(wrapped instanceof Error ? wrapped.message : 'Failed to revert confirmed payment.');
+      }
+    } finally {
+      setSavingReceiptEdit(false);
+    }
+  };
+
+  // Open inline editor for any confirmed payment in Club Ledger
+  const openEditLedgerPayment = (payment: ClubPayment) => {
+    setError(null);
+    setNotice(null);
+    setExpandedPlayerUid(payment.uid);
+    setDetailYear(payment.monthKey.slice(0, 4));
+    setDetailMonth('all');
+    setEditingLedgerPayment({
+      originalUid: payment.uid,
+      originalMonthKey: payment.monthKey,
+      targetUid: payment.uid,
+      targetMonthKey: payment.monthKey,
+      amountInput: String(payment.amount ?? monthlyFee),
+      source: payment.source || 'manual',
+      gmailMessageId: payment.gmailMessageId || '',
+      receiptDateIso: payment.receiptDateIso || '',
+    });
+  };
+
+  // Save edits to a confirmed Club Ledger payment (player reassignment, month move, or amount fix)
+  const handleSaveEditedLedgerPayment = async () => {
+    if (!isManagerOrAdmin || !editingLedgerPayment) return;
+    const parsedAmount = Number(editingLedgerPayment.amountInput);
+    if (!Number.isFinite(parsedAmount) || parsedAmount < 0 || parsedAmount > 1000) {
+      setError('Payment amount must be between $0 and $1,000.');
+      return;
+    }
+
+    setError(null);
+    setNotice(null);
+    setSavingLedgerEdit(true);
+
+    try {
+      const {
+        originalUid,
+        originalMonthKey,
+        targetUid,
+        targetMonthKey,
+        source,
+        gmailMessageId,
+        receiptDateIso,
+      } = editingLedgerPayment;
+
+      const originalId = `${originalUid}_${originalMonthKey}`;
+      const targetId = `${targetUid}_${targetMonthKey}`;
+      const safeAmount = Math.min(1000, Math.max(0, Math.round(parsedAmount * 100) / 100));
+
+      const batch = writeBatch(db);
+
+      if (originalId !== targetId) {
+        batch.set(
+          doc(db, 'payments', originalId),
+          {
+            id: originalId,
+            uid: originalUid,
+            monthKey: originalMonthKey,
+            paid: false,
+            amount: 0,
+            source,
+            gmailMessageId: '',
+            receiptDateIso: '',
+            recordedBy: user.uid,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      }
+
+      batch.set(
+        doc(db, 'payments', targetId),
+        {
+          id: targetId,
+          uid: targetUid,
+          monthKey: targetMonthKey,
+          paid: true,
+          amount: safeAmount,
+          source,
+          ...(gmailMessageId ? { gmailMessageId: gmailMessageId.slice(0, 128) } : {}),
+          ...(receiptDateIso ? { receiptDateIso: receiptDateIso.slice(0, 40) } : {}),
+          recordedBy: user.uid,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      await batch.commit();
+      setEditingLedgerPayment(null);
+      if (targetUid !== originalUid) {
+        setExpandedPlayerUid(targetUid);
+      }
+      setDetailYear(targetMonthKey.slice(0, 4));
+
+      const targetPlayer = playersById.get(targetUid);
+      const targetName = targetPlayer ? `${targetPlayer.firstName} ${targetPlayer.lastName}` : targetUid;
+      setNotice(
+        `Updated payment to ${targetName} · ${formatMonthKeyShort(targetMonthKey)} (${formatCurrency(
+          safeAmount
+        )}).`
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, 'payments');
+      } catch (wrapped) {
+        setError(wrapped instanceof Error ? wrapped.message : 'Failed to modify confirmed payment.');
+      }
+    } finally {
+      setSavingLedgerEdit(false);
+    }
+  };
+
+  const handleRevertEditedLedgerPayment = async () => {
+    if (!editingLedgerPayment) return;
+    const { originalUid, originalMonthKey } = editingLedgerPayment;
+    setEditingLedgerPayment(null);
+    await handleTogglePayment(originalUid, originalMonthKey, false);
   };
 
   const handleDeleteAlias = async (aliasId: string) => {
@@ -945,10 +1459,10 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
     for (const pay of payments) {
       if (!pay.paid || !filteredUidSet.has(pay.uid)) continue;
       if (pay.monthKey !== currentMonthKey) continue;
-      sum += Number(pay.amount) || 25;
+      sum += Number(pay.amount) || monthlyFee;
     }
     return Math.round(sum * 100) / 100;
-  }, [filteredLedgerPlayers, payments, currentMonthKey]);
+  }, [filteredLedgerPlayers, payments, currentMonthKey, monthlyFee]);
 
   const readySelectedReceiptsCount = useMemo(
     () =>
@@ -1000,13 +1514,19 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
               <button
                 type="button"
                 onClick={() => setSection('receipts')}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap transition-colors ${
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap inline-flex items-center gap-1.5 transition-colors ${
                   section === 'receipts'
                     ? 'bg-white text-slate-900 shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Receipts{accessToken ? ` (${paymentOnlyReceiptCount})` : ''}
+                <span>Receipts{accessToken ? ` (${paymentOnlyReceiptCount})` : ''}</span>
+                {accessToken && pendingConfirmCount > 0 && isManagerOrAdmin && (
+                  <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500 text-white text-[10px] font-bold font-mono-tabular leading-none">
+                    <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                    {pendingConfirmCount}
+                  </span>
+                )}
               </button>
             </div>
 
@@ -1090,8 +1610,9 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                 <button
                   type="button"
                   onClick={() => setSection('receipts')}
-                  className="text-[11px] font-semibold text-emerald-700 hover:underline whitespace-nowrap"
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 hover:underline whitespace-nowrap"
                 >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
                   {pendingConfirmCount} new
                 </button>
               )}
@@ -1143,9 +1664,16 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               {/* Minimal Toolbar */}
               <div className="px-4 py-3 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
-                <span className="text-xs font-medium text-slate-500 font-mono-tabular">
-                  {filteredLedgerPlayers.length}/{players.length} members
-                </span>
+                <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500 font-mono-tabular">
+                  <span className="font-medium">
+                    {filteredLedgerPlayers.length}/{players.length} members
+                  </span>
+                  <span className="text-slate-300">|</span>
+                  <span>
+                    Monthly fee:{' '}
+                    <strong className="text-slate-800">{formatCurrency(monthlyFee)}</strong>
+                  </span>
+                </div>
 
                 <div className="flex items-center gap-1.5">
                   {showLedgerSearch || memberSearch ? (
@@ -1185,6 +1713,33 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                 </div>
               </div>
 
+              {/* New Email Payments Highlight Banner in Ledger */}
+              {accessToken && pendingConfirmCount > 0 && isManagerOrAdmin && (
+                <div className="px-4 py-2.5 bg-amber-50/85 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2 text-amber-950 font-medium">
+                    <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+                    <span>
+                      <strong className="font-bold font-mono-tabular">
+                        {pendingConfirmCount}
+                      </strong>{' '}
+                      new payment {pendingConfirmCount === 1 ? 'email' : 'emails'} received and
+                      waiting for confirmation.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setReceiptScope('payments');
+                      setReceiptSearchInput('');
+                      setSection('receipts');
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold whitespace-nowrap transition-colors"
+                  >
+                    Review Receipts
+                  </button>
+                </div>
+              )}
+
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
@@ -1221,13 +1776,29 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                         const toggleId = `${p.uid}_${currentMonthKey}`;
                         const fullName = `${p.firstName} ${p.lastName}`;
 
+                        const playerPendingReceipts = pendingReceiptsByUid.get(p.uid) || [];
+                        const hasPendingReceipt = playerPendingReceipts.length > 0;
+                        const pendingReceiptTotal = playerPendingReceipts.reduce(
+                          (sum, r) => sum + (r.item.amount ?? 0),
+                          0
+                        );
+
                         const openPlayerDetails = () => {
                           if (isExpanded) {
                             setExpandedPlayerUid(null);
+                            if (editingLedgerPayment?.originalUid === p.uid) {
+                              setEditingLedgerPayment(null);
+                            }
                           } else {
                             setExpandedPlayerUid(p.uid);
                             setDetailYear(currentYearStr);
                             setDetailMonth('all');
+                            setManualAmountInput(String(monthlyFee));
+                            setManualStartPref('current');
+                            setManualStartOverride('');
+                            setManualCountOverride(null);
+                            setManualCustomMonths(null);
+                            setEditingLedgerPayment(null);
                           }
                         };
 
@@ -1242,15 +1813,45 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
 
                         return (
                           <React.Fragment key={p.uid}>
-                            <tr className="hover:bg-slate-50/70 transition-colors">
+                            <tr
+                              className={`transition-colors ${
+                                hasPendingReceipt
+                                  ? 'border-l-4 border-l-amber-500 bg-amber-50/50 hover:bg-amber-50/80'
+                                  : 'hover:bg-slate-50/70'
+                              }`}
+                            >
                               <td className="py-3 px-5 align-middle whitespace-nowrap">
-                                <div className="font-semibold text-slate-900">{fullName}</div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-semibold text-slate-900">{fullName}</span>
+                                  {hasPendingReceipt && isManagerOrAdmin && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setReceiptScope('payments');
+                                        setReceiptSearchInput(fullName);
+                                        setShowReceiptSearch(true);
+                                        setSection('receipts');
+                                      }}
+                                      title="Review new payment email for this member"
+                                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 hover:text-amber-950 hover:underline"
+                                    >
+                                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                                      <span>
+                                        New email
+                                        {pendingReceiptTotal > 0
+                                          ? ` (${formatCurrency(pendingReceiptTotal)})`
+                                          : ''}{' '}
+                                        · Review
+                                      </span>
+                                    </button>
+                                  )}
+                                </div>
                                 <div className="text-[11px] text-slate-500 capitalize">
                                   {p.role}
                                 </div>
                               </td>
 
-                              {/* Status (Current Month): Toggle Switch for Managers + Status + Proof */}
+                              {/* Status (Current Month): Toggle Switch for Managers + Status + Edit + Proof */}
                               <td className="py-3 px-4 align-middle whitespace-nowrap">
                                 <div className="inline-flex items-center gap-2.5">
                                   {isManagerOrAdmin && (
@@ -1280,10 +1881,21 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                   )}
 
                                   {isPaidCurrentMonth ? (
-                                    <div className="inline-flex items-center gap-1.5">
+                                    <div className="inline-flex items-center gap-1">
                                       <span className="font-semibold text-emerald-700 font-mono-tabular">
-                                        Paid · {formatCurrency(currentMonthPayment?.amount ?? 25)}
+                                        Paid · {formatCurrency(currentMonthPayment?.amount ?? monthlyFee)}
                                       </span>
+                                      {isManagerOrAdmin && currentMonthPayment && (
+                                        <button
+                                          type="button"
+                                          onClick={() => openEditLedgerPayment(currentMonthPayment)}
+                                          title="Modify confirmed payment"
+                                          aria-label={`Modify confirmed payment for ${fullName}`}
+                                          className="p-1 rounded-md text-slate-400 hover:text-emerald-700 hover:bg-slate-100 transition-colors"
+                                        >
+                                          <Pencil className="w-3.5 h-3.5" />
+                                        </button>
+                                      )}
                                       {currentMonthPayment?.source === 'gmail' &&
                                         currentMonthPayment.gmailMessageId && (
                                           <button
@@ -1367,128 +1979,642 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                               )}
                             </tr>
 
-                            {/* Expandable Year (YYYY) + 3-Letter Month (Jan-Dec) Details & Add Payments Drawer */}
-                            {isExpanded && (
-                              <tr className="bg-slate-50/85">
-                                <td colSpan={isManagerOrAdmin ? 4 : 3} className="px-5 py-3.5">
-                                  <div className="space-y-3">
-                                    <div className="flex flex-wrap items-center justify-between gap-2">
-                                      <div className="flex flex-wrap items-center gap-2">
-                                        <select
-                                          value={detailYear}
-                                          onChange={(e) => setDetailYear(e.target.value)}
-                                          aria-label="Filter year"
-                                          className="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-mono-tabular font-semibold text-slate-900"
-                                        >
-                                          {availableYears.map((yr) => (
-                                            <option key={yr} value={yr}>
-                                              {yr}
-                                            </option>
-                                          ))}
-                                        </select>
+                            {/* Expandable Rolling Payment Recorder + Year/Month Details Drawer */}
+                            {isExpanded && (() => {
+                              const parsedManualAmount = Number(manualAmountInput);
+                              const validManualAmount =
+                                Number.isFinite(parsedManualAmount) && parsedManualAmount > 0
+                                  ? parsedManualAmount
+                                  : null;
+                              const manualPlan = computeRollingPaymentPlan({
+                                uid: p.uid,
+                                amount: validManualAmount,
+                                monthlyFee,
+                                currentMonthKey,
+                                paidKeySet,
+                                startPreference: manualStartPref,
+                                overrideStartMonthKey: manualStartOverride || undefined,
+                                overrideMonthCount:
+                                  manualCountOverride !== null ? manualCountOverride : undefined,
+                              });
+                              const effectiveManualMonths =
+                                manualCustomMonths !== null
+                                  ? manualCustomMonths
+                                  : manualPlan.targetMonths;
+                              const isManualOverridden = Boolean(
+                                manualStartOverride ||
+                                  manualCountOverride !== null ||
+                                  manualCustomMonths !== null
+                              );
+                              const presetMultiples = [1, 2, 3, 4];
 
-                                        <select
-                                          value={detailMonth}
-                                          onChange={(e) => setDetailMonth(e.target.value)}
-                                          aria-label="Filter month"
-                                          className="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-semibold text-slate-900"
-                                        >
-                                          <option value="all">All</option>
-                                          {MONTH_ABBREVS.map((m) => (
-                                            <option key={m.num} value={m.num}>
-                                              {m.label}
-                                            </option>
-                                          ))}
-                                        </select>
+                              return (
+                                <tr className="bg-slate-50/85">
+                                  <td colSpan={isManagerOrAdmin ? 4 : 3} className="px-5 py-4">
+                                    <div className="space-y-4">
+                                      {/* Rolling Payment Calculator & Manager Override Card */}
+                                      {isManagerOrAdmin && (
+                                        <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
+                                          <div className="flex flex-wrap items-center justify-between gap-2">
+                                            <div>
+                                              <div className="text-xs font-bold text-slate-900">
+                                                Record Payment — Rolling Coverage
+                                              </div>
+                                              <div className="text-[11px] text-slate-500">
+                                                {manualPlan.isCurrentMonthPaid ? (
+                                                  <>
+                                                    Current month paid · First unpaid from next
+                                                    month:{' '}
+                                                    <span className="font-semibold text-slate-800">
+                                                      {formatMonthKeyShort(
+                                                        manualPlan.firstUnpaidFromNext
+                                                      )}
+                                                    </span>
+                                                  </>
+                                                ) : (
+                                                  <>
+                                                    Current month ({formatMonthKeyShort(currentMonthKey)}) is
+                                                    unpaid · Choose start month below
+                                                  </>
+                                                )}
+                                              </div>
+                                            </div>
 
-                                        <span className="text-[11px] font-mono-tabular text-slate-500">
-                                          {yearPaidCount}/12 paid in {detailYear}
-                                        </span>
-                                      </div>
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              {presetMultiples.map((mult) => {
+                                                const presetVal = Math.round(monthlyFee * mult * 100) / 100;
+                                                const isActivePreset =
+                                                  validManualAmount !== null &&
+                                                  Math.abs(validManualAmount - presetVal) < 0.01;
+                                                return (
+                                                  <button
+                                                    key={mult}
+                                                    type="button"
+                                                    onClick={() => {
+                                                      setManualAmountInput(String(presetVal));
+                                                      setManualCountOverride(null);
+                                                      setManualCustomMonths(null);
+                                                    }}
+                                                    className={`px-2 py-1 rounded-md border text-[11px] font-mono-tabular font-semibold transition-colors ${
+                                                      isActivePreset
+                                                        ? 'border-emerald-700 bg-emerald-50 text-emerald-800'
+                                                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                                                    }`}
+                                                  >
+                                                    ${presetVal} ({mult}m)
+                                                  </button>
+                                                );
+                                              })}
+                                            </div>
+                                          </div>
 
-                                      <button
-                                        type="button"
-                                        onClick={() => setExpandedPlayerUid(null)}
-                                        aria-label="Close details"
-                                        className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"
-                                      >
-                                        <X className="w-3.5 h-3.5" />
-                                      </button>
-                                    </div>
+                                          <div className="grid sm:grid-cols-12 gap-3 items-end">
+                                            {/* Payment Amount */}
+                                            <div className="sm:col-span-3">
+                                              <label
+                                                htmlFor={`manual-amount-${p.uid}`}
+                                                className="block text-[11px] font-semibold text-slate-600 mb-1"
+                                              >
+                                                Amount Paid ($)
+                                              </label>
+                                              <input
+                                                id={`manual-amount-${p.uid}`}
+                                                type="number"
+                                                min={1}
+                                                max={5000}
+                                                step="any"
+                                                value={manualAmountInput}
+                                                onChange={(e) => {
+                                                  setManualAmountInput(e.target.value);
+                                                  setManualCountOverride(null);
+                                                  setManualCustomMonths(null);
+                                                }}
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono-tabular font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
+                                              />
+                                            </div>
 
-                                    <div
-                                      className={`grid gap-1.5 ${
-                                        visibleDetailMonths.length === 1
-                                          ? 'grid-cols-1 max-w-[220px]'
-                                          : 'grid-cols-4 sm:grid-cols-6 md:grid-cols-12'
-                                      }`}
-                                    >
-                                      {visibleDetailMonths.map((m) => {
-                                        const mk = `${detailYear}-${m.num}`;
-                                        const payRecord = payments.find(
-                                          (pay) =>
-                                            pay.uid === p.uid &&
-                                            pay.monthKey === mk &&
-                                            pay.paid
-                                        );
-                                        const paidInMk = Boolean(payRecord);
-                                        const isCurrent = mk === currentMonthKey;
+                                            {/* Start Month Override */}
+                                            <div className="sm:col-span-4">
+                                              <label
+                                                htmlFor={`manual-start-${p.uid}`}
+                                                className="block text-[11px] font-semibold text-slate-600 mb-1"
+                                              >
+                                                Start Month (Override)
+                                              </label>
+                                              <select
+                                                id={`manual-start-${p.uid}`}
+                                                value={manualPlan.resolvedStartMonthKey}
+                                                onChange={(e) => {
+                                                  setManualStartOverride(e.target.value);
+                                                  setManualCustomMonths(null);
+                                                }}
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono-tabular font-semibold text-slate-900"
+                                              >
+                                                {Array.from(
+                                                  new Set([
+                                                    ...allKnownMonths,
+                                                    manualPlan.resolvedStartMonthKey,
+                                                  ])
+                                                )
+                                                  .sort()
+                                                  .map((mk) => (
+                                                    <option key={mk} value={mk}>
+                                                      {formatMonthKeyShort(mk)} ({mk})
+                                                      {paidKeySet.has(`${p.uid}_${mk}`)
+                                                        ? ' · Paid'
+                                                        : ''}
+                                                    </option>
+                                                  ))}
+                                              </select>
+                                            </div>
 
-                                        return (
-                                          <div
-                                            key={mk}
-                                            className="flex flex-col items-stretch gap-1"
-                                          >
-                                            <button
-                                              type="button"
-                                              disabled={
-                                                !isManagerOrAdmin ||
-                                                togglingKey === `${p.uid}_${mk}`
-                                              }
-                                              onClick={() => {
-                                                if (isManagerOrAdmin) {
-                                                  handleTogglePayment(p.uid, mk, !paidInMk);
+                                            {/* Months Covered Override */}
+                                            <div className="sm:col-span-2">
+                                              <label
+                                                htmlFor={`manual-months-${p.uid}`}
+                                                className="block text-[11px] font-semibold text-slate-600 mb-1"
+                                              >
+                                                Months
+                                              </label>
+                                              <select
+                                                id={`manual-months-${p.uid}`}
+                                                value={manualPlan.resolvedMonthCount}
+                                                onChange={(e) => {
+                                                  setManualCountOverride(Number(e.target.value));
+                                                  setManualCustomMonths(null);
+                                                }}
+                                                className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono-tabular font-semibold text-slate-900"
+                                              >
+                                                {ROLLOVER_MONTH_COUNTS.map((n) => (
+                                                  <option key={n} value={n}>
+                                                    {n} {n === 1 ? 'mo' : 'mos'}
+                                                  </option>
+                                                ))}
+                                              </select>
+                                            </div>
+
+                                            {/* Apply Button */}
+                                            <div className="sm:col-span-3">
+                                              <button
+                                                type="button"
+                                                disabled={
+                                                  savingManualBatch ||
+                                                  effectiveManualMonths.length === 0 ||
+                                                  validManualAmount === null
                                                 }
-                                              }}
-                                              title={
-                                                isManagerOrAdmin
-                                                  ? `${m.label} ${detailYear}: click to mark ${paidInMk ? 'unpaid' : 'paid'}`
-                                                  : `${m.label} ${detailYear}: ${paidInMk ? 'Paid' : 'Unpaid'}`
-                                              }
-                                              className={`px-2 py-1.5 rounded-md border text-[11px] font-semibold transition-colors flex items-center justify-center gap-1 disabled:cursor-default ${
-                                                paidInMk
-                                                  ? 'bg-emerald-700 border-emerald-700 text-white hover:bg-emerald-800'
-                                                  : isCurrent
-                                                    ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
-                                                    : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
-                                              }`}
-                                            >
-                                              <span>{m.label}</span>
-                                              {paidInMk && <Check className="w-3 h-3 shrink-0" />}
-                                            </button>
+                                                onClick={() =>
+                                                  validManualAmount !== null &&
+                                                  handleApplyManualRollingPayment(
+                                                    p.uid,
+                                                    effectiveManualMonths,
+                                                    validManualAmount
+                                                  )
+                                                }
+                                                className="w-full px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors"
+                                              >
+                                                {savingManualBatch ? (
+                                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                ) : (
+                                                  <Check className="w-3.5 h-3.5" />
+                                                )}
+                                                Apply {effectiveManualMonths.length}m
+                                              </button>
+                                            </div>
+                                          </div>
 
-                                            {payRecord?.source === 'gmail' &&
-                                              payRecord.gmailMessageId && (
+                                          {/* Current vs Next Month Choice (when current month is unpaid) */}
+                                          {!manualPlan.isCurrentMonthPaid && (
+                                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                                              <span className="text-[11px] font-semibold text-slate-600">
+                                                Apply starting from:
+                                              </span>
+                                              <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-100 border border-slate-200">
                                                 <button
                                                   type="button"
-                                                  onClick={() =>
-                                                    handleOpenLedgerProof(payRecord, fullName)
-                                                  }
-                                                  title={`Email proof for ${m.label} ${detailYear}`}
-                                                  className="text-[10px] text-emerald-700 hover:underline inline-flex items-center justify-center gap-0.5"
+                                                  onClick={() => {
+                                                    setManualStartPref('current');
+                                                    setManualStartOverride('');
+                                                    setManualCustomMonths(null);
+                                                  }}
+                                                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                                                    !manualStartOverride &&
+                                                    manualStartPref === 'current'
+                                                      ? 'bg-white text-emerald-800 shadow-xs'
+                                                      : 'text-slate-600 hover:text-slate-900'
+                                                  }`}
                                                 >
-                                                  <FileText className="w-2.5 h-2.5" />
-                                                  <span>Proof</span>
+                                                  Current ({formatMonthKeyShort(currentMonthKey)})
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setManualStartPref('next');
+                                                    setManualStartOverride('');
+                                                    setManualCustomMonths(null);
+                                                  }}
+                                                  className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors ${
+                                                    !manualStartOverride &&
+                                                    manualStartPref === 'next'
+                                                      ? 'bg-white text-emerald-800 shadow-xs'
+                                                      : 'text-slate-600 hover:text-slate-900'
+                                                  }`}
+                                                >
+                                                  Next unpaid (
+                                                  {formatMonthKeyShort(
+                                                    manualPlan.firstUnpaidFromNext
+                                                  )}
+                                                  )
+                                                </button>
+                                              </div>
+                                            </div>
+                                          )}
+
+                                          {/* Calculation Summary & Removable Target Months */}
+                                          <div className="pt-2 border-t border-slate-100 space-y-2">
+                                            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                                              <div className="flex flex-wrap items-center gap-2 text-slate-600">
+                                                <span className="font-mono-tabular font-semibold text-slate-800">
+                                                  {validManualAmount !== null
+                                                    ? `${formatCurrency(validManualAmount)} ÷ ${formatCurrency(monthlyFee)} = ${manualPlan.calculatedCount} ${
+                                                        manualPlan.calculatedCount === 1
+                                                          ? 'month'
+                                                          : 'months'
+                                                      }`
+                                                    : 'Enter payment amount'}
+                                                </span>
+                                                {manualPlan.underFee && (
+                                                  <span className="text-amber-700 font-medium">
+                                                    (Below monthly fee — adjust months if needed)
+                                                  </span>
+                                                )}
+                                                {!manualPlan.underFee &&
+                                                  manualPlan.remainder > 0 && (
+                                                    <span className="text-amber-700 font-medium font-mono-tabular">
+                                                      (+{formatCurrency(manualPlan.remainder)} extra)
+                                                    </span>
+                                                  )}
+                                                {manualPlan.skippedPaidCount > 0 && (
+                                                  <span className="text-emerald-700 font-medium">
+                                                    Skipped {manualPlan.skippedPaidCount} already-paid{' '}
+                                                    {manualPlan.skippedPaidCount === 1
+                                                      ? 'month'
+                                                      : 'months'}
+                                                  </span>
+                                                )}
+                                              </div>
+
+                                              {isManualOverridden && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => {
+                                                    setManualStartOverride('');
+                                                    setManualCountOverride(null);
+                                                    setManualCustomMonths(null);
+                                                  }}
+                                                  className="text-[11px] font-semibold text-emerald-700 hover:underline whitespace-nowrap"
+                                                >
+                                                  Manual override · Reset auto
                                                 </button>
                                               )}
+                                            </div>
+
+                                            <div className="flex flex-wrap items-center gap-1.5">
+                                              <span className="text-[11px] text-slate-500 mr-0.5">
+                                                Months covered:
+                                              </span>
+                                              {effectiveManualMonths.map((mk) => (
+                                                <span
+                                                  key={mk}
+                                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-emerald-200 bg-emerald-50 text-emerald-900 font-mono-tabular text-[11px] font-semibold"
+                                                >
+                                                  {formatMonthKeyShort(mk)}
+                                                  {effectiveManualMonths.length > 1 && (
+                                                    <button
+                                                      type="button"
+                                                      onClick={() =>
+                                                        setManualCustomMonths(
+                                                          effectiveManualMonths.filter(
+                                                            (m) => m !== mk
+                                                          )
+                                                        )
+                                                      }
+                                                      title={`Remove ${formatMonthKeyShort(mk)}`}
+                                                      aria-label={`Remove ${formatMonthKeyShort(mk)}`}
+                                                      className="text-emerald-700 hover:text-rose-700"
+                                                    >
+                                                      <X className="w-3 h-3" />
+                                                    </button>
+                                                  )}
+                                                </span>
+                                              ))}
+                                            </div>
                                           </div>
-                                        );
-                                      })}
+                                        </div>
+                                      )}
+
+                                      {/* Modify Confirmed Payment Editor (triggered from any paid month or current-month edit icon) */}
+                                      {isManagerOrAdmin &&
+                                        editingLedgerPayment &&
+                                        editingLedgerPayment.originalUid === p.uid && (
+                                          <div className="rounded-xl border-2 border-emerald-600/40 bg-emerald-50/40 p-4 space-y-3">
+                                            <div className="flex items-center justify-between gap-2">
+                                              <div>
+                                                <div className="text-xs font-bold text-slate-900">
+                                                  Modify Confirmed Payment (
+                                                  {formatMonthKeyShort(
+                                                    editingLedgerPayment.originalMonthKey
+                                                  )}
+                                                  )
+                                                </div>
+                                                <div className="text-[11px] text-slate-600">
+                                                  Reassign player, move to a different month, update
+                                                  the amount, or revert to unpaid.
+                                                </div>
+                                              </div>
+                                              <button
+                                                type="button"
+                                                onClick={() => setEditingLedgerPayment(null)}
+                                                aria-label="Close payment editor"
+                                                className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-white/70"
+                                              >
+                                                <X className="w-3.5 h-3.5" />
+                                              </button>
+                                            </div>
+
+                                            <div className="grid sm:grid-cols-12 gap-3 items-end">
+                                              <div className="sm:col-span-4">
+                                                <label
+                                                  htmlFor={`edit-player-${p.uid}`}
+                                                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                                                >
+                                                  Player
+                                                </label>
+                                                <select
+                                                  id={`edit-player-${p.uid}`}
+                                                  value={editingLedgerPayment.targetUid}
+                                                  onChange={(e) =>
+                                                    setEditingLedgerPayment((prev) =>
+                                                      prev
+                                                        ? { ...prev, targetUid: e.target.value }
+                                                        : prev
+                                                    )
+                                                  }
+                                                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-900"
+                                                >
+                                                  {sortedPlayers.map((pl) => (
+                                                    <option key={pl.uid} value={pl.uid}>
+                                                      {pl.firstName} {pl.lastName}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                              </div>
+
+                                              <div className="sm:col-span-3">
+                                                <label
+                                                  htmlFor={`edit-month-${p.uid}`}
+                                                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                                                >
+                                                  Month
+                                                </label>
+                                                <select
+                                                  id={`edit-month-${p.uid}`}
+                                                  value={editingLedgerPayment.targetMonthKey}
+                                                  onChange={(e) =>
+                                                    setEditingLedgerPayment((prev) =>
+                                                      prev
+                                                        ? {
+                                                            ...prev,
+                                                            targetMonthKey: e.target.value,
+                                                          }
+                                                        : prev
+                                                    )
+                                                  }
+                                                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono-tabular font-semibold text-slate-900"
+                                                >
+                                                  {Array.from(
+                                                    new Set([
+                                                      ...allKnownMonths,
+                                                      editingLedgerPayment.targetMonthKey,
+                                                    ])
+                                                  )
+                                                    .sort()
+                                                    .map((mk) => (
+                                                      <option key={mk} value={mk}>
+                                                        {formatMonthKeyShort(mk)} ({mk})
+                                                      </option>
+                                                    ))}
+                                                </select>
+                                              </div>
+
+                                              <div className="sm:col-span-2">
+                                                <label
+                                                  htmlFor={`edit-amount-${p.uid}`}
+                                                  className="block text-[11px] font-semibold text-slate-600 mb-1"
+                                                >
+                                                  Amount ($)
+                                                </label>
+                                                <input
+                                                  id={`edit-amount-${p.uid}`}
+                                                  type="number"
+                                                  min={0}
+                                                  max={1000}
+                                                  step="any"
+                                                  value={editingLedgerPayment.amountInput}
+                                                  onChange={(e) =>
+                                                    setEditingLedgerPayment((prev) =>
+                                                      prev
+                                                        ? { ...prev, amountInput: e.target.value }
+                                                        : prev
+                                                    )
+                                                  }
+                                                  className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-mono-tabular font-bold text-slate-900"
+                                                />
+                                              </div>
+
+                                              <div className="sm:col-span-3 flex items-center gap-1.5">
+                                                <button
+                                                  type="button"
+                                                  disabled={savingLedgerEdit}
+                                                  onClick={handleSaveEditedLedgerPayment}
+                                                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-50 transition-colors"
+                                                >
+                                                  {savingLedgerEdit ? (
+                                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                  ) : (
+                                                    <Check className="w-3.5 h-3.5" />
+                                                  )}
+                                                  Save
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  disabled={savingLedgerEdit}
+                                                  onClick={handleRevertEditedLedgerPayment}
+                                                  title="Mark unpaid"
+                                                  className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-xs font-semibold inline-flex items-center justify-center gap-1 whitespace-nowrap disabled:opacity-50 transition-colors"
+                                                >
+                                                  <RotateCcw className="w-3.5 h-3.5" />
+                                                  Unpaid
+                                                </button>
+                                              </div>
+                                            </div>
+                                          </div>
+                                        )}
+
+                                      {/* Existing 12-Month Calendar Grid (Individual Override / History) */}
+                                      <div className="space-y-2.5">
+                                        <div className="flex flex-wrap items-center justify-between gap-2">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <select
+                                              value={detailYear}
+                                              onChange={(e) => setDetailYear(e.target.value)}
+                                              aria-label="Filter year"
+                                              className="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-mono-tabular font-semibold text-slate-900"
+                                            >
+                                              {availableYears.map((yr) => (
+                                                <option key={yr} value={yr}>
+                                                  {yr}
+                                                </option>
+                                              ))}
+                                            </select>
+
+                                            <select
+                                              value={detailMonth}
+                                              onChange={(e) => setDetailMonth(e.target.value)}
+                                              aria-label="Filter month"
+                                              className="px-2.5 py-1 rounded-md border border-slate-300 bg-white text-xs font-semibold text-slate-900"
+                                            >
+                                              <option value="all">All</option>
+                                              {MONTH_ABBREVS.map((m) => (
+                                                <option key={m.num} value={m.num}>
+                                                  {m.label}
+                                                </option>
+                                              ))}
+                                            </select>
+
+                                            <span className="text-[11px] font-mono-tabular text-slate-500">
+                                              {yearPaidCount}/12 paid in {detailYear}
+                                            </span>
+                                          </div>
+
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setExpandedPlayerUid(null);
+                                              setEditingLedgerPayment(null);
+                                            }}
+                                            aria-label="Close details"
+                                            className="p-1 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-200/60"
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+
+                                        <div
+                                          className={`grid gap-1.5 ${
+                                            visibleDetailMonths.length === 1
+                                              ? 'grid-cols-1 max-w-[220px]'
+                                              : 'grid-cols-4 sm:grid-cols-6 md:grid-cols-12'
+                                          }`}
+                                        >
+                                          {visibleDetailMonths.map((m) => {
+                                            const mk = `${detailYear}-${m.num}`;
+                                            const payRecord = payments.find(
+                                              (pay) =>
+                                                pay.uid === p.uid &&
+                                                pay.monthKey === mk &&
+                                                pay.paid
+                                            );
+                                            const paidInMk = Boolean(payRecord);
+                                            const isCurrent = mk === currentMonthKey;
+                                            const isBeingEdited =
+                                              editingLedgerPayment?.originalUid === p.uid &&
+                                              editingLedgerPayment?.originalMonthKey === mk;
+
+                                            return (
+                                              <div
+                                                key={mk}
+                                                className="flex flex-col items-stretch gap-1"
+                                              >
+                                                <button
+                                                  type="button"
+                                                  disabled={
+                                                    !isManagerOrAdmin ||
+                                                    togglingKey === `${p.uid}_${mk}`
+                                                  }
+                                                  onClick={() => {
+                                                    if (isManagerOrAdmin) {
+                                                      handleTogglePayment(p.uid, mk, !paidInMk);
+                                                    }
+                                                  }}
+                                                  title={
+                                                    isManagerOrAdmin
+                                                      ? `${m.label} ${detailYear}: click to mark ${paidInMk ? 'unpaid' : 'paid'}`
+                                                      : `${m.label} ${detailYear}: ${paidInMk ? 'Paid' : 'Unpaid'}`
+                                                  }
+                                                  className={`px-2 py-1.5 rounded-md border text-[11px] font-semibold transition-colors flex items-center justify-center gap-1 disabled:cursor-default ${
+                                                    isBeingEdited
+                                                      ? 'bg-emerald-800 border-emerald-900 text-white ring-2 ring-emerald-500/40'
+                                                      : paidInMk
+                                                        ? 'bg-emerald-700 border-emerald-700 text-white hover:bg-emerald-800'
+                                                        : isCurrent
+                                                          ? 'bg-amber-50 border-amber-300 text-amber-900 hover:bg-amber-100'
+                                                          : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                                                  }`}
+                                                >
+                                                  <span>{m.label}</span>
+                                                  {paidInMk && (
+                                                    <Check className="w-3 h-3 shrink-0" />
+                                                  )}
+                                                </button>
+
+                                                {payRecord && (
+                                                  <div className="flex items-center justify-center gap-1.5">
+                                                    {isManagerOrAdmin && (
+                                                      <button
+                                                        type="button"
+                                                        onClick={() =>
+                                                          openEditLedgerPayment(payRecord)
+                                                        }
+                                                        title={`Modify ${m.label} ${detailYear} payment (${formatCurrency(payRecord.amount ?? monthlyFee)})`}
+                                                        className={`text-[10px] hover:underline inline-flex items-center justify-center gap-0.5 ${
+                                                          isBeingEdited
+                                                            ? 'text-emerald-900 font-bold'
+                                                            : 'text-slate-600 hover:text-emerald-700'
+                                                        }`}
+                                                      >
+                                                        <Pencil className="w-2.5 h-2.5" />
+                                                        <span>Edit</span>
+                                                      </button>
+                                                    )}
+                                                    {payRecord.source === 'gmail' &&
+                                                      payRecord.gmailMessageId && (
+                                                        <button
+                                                          type="button"
+                                                          onClick={() =>
+                                                            handleOpenLedgerProof(
+                                                              payRecord,
+                                                              fullName
+                                                            )
+                                                          }
+                                                          title={`Email proof for ${m.label} ${detailYear}`}
+                                                          className="text-[10px] text-emerald-700 hover:underline inline-flex items-center justify-center gap-0.5"
+                                                        >
+                                                          <FileText className="w-2.5 h-2.5" />
+                                                          <span>Proof</span>
+                                                        </button>
+                                                      )}
+                                                  </div>
+                                                )}
+                                              </div>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
                                     </div>
-                                  </div>
-                                </td>
-                              </tr>
-                            )}
+                                  </td>
+                                </tr>
+                              );
+                            })()}
                           </React.Fragment>
                         );
                       })
@@ -1641,13 +2767,27 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                           <input
                             type="number"
                             min={1}
-                            max={500}
+                            max={1000}
+                            step="any"
                             value={monthlyFee}
                             onChange={(e) =>
-                              setMonthlyFee(Math.max(1, Number(e.target.value) || 25))
+                              setMonthlyFee(
+                                Math.max(1, Math.min(1000, Number(e.target.value) || normalizedClubFee))
+                              )
                             }
-                            className="w-16 px-2 py-1 rounded-md border border-slate-300 bg-white font-mono-tabular font-semibold text-slate-900"
+                            className="w-20 px-2 py-1 rounded-md border border-slate-300 bg-white font-mono-tabular font-semibold text-slate-900"
                           />
+                          {Math.abs(monthlyFee - normalizedClubFee) >= 0.01 ? (
+                            <button
+                              type="button"
+                              onClick={() => setMonthlyFee(normalizedClubFee)}
+                              className="text-[11px] font-semibold text-emerald-700 hover:underline"
+                            >
+                              Reset (${normalizedClubFee})
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">Club setting</span>
+                          )}
                         </label>
 
                         <label className="inline-flex items-center gap-2 text-slate-700 font-medium cursor-pointer select-none">
@@ -1657,14 +2797,14 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                             onChange={(e) => setAutoConfirmExact(e.target.checked)}
                             className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-600"
                           />
-                          Auto-confirm exact matches
+                          Auto-confirm exact matches (when current month paid)
                         </label>
                       </div>
                     )}
                   </div>
 
                   {/* Extracted Receipts Table */}
-                  {loadingReceipts ? (
+                  {loadingReceipts && extractedReceipts.length === 0 ? (
                     <div className="p-6 space-y-2.5">
                       {[0, 1, 2, 3, 4].map((i) => (
                         <div
@@ -1736,11 +2876,15 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                               <tr
                                 key={row.item.messageId}
                                 className={`transition-colors ${
-                                  isProofSelected
-                                    ? 'bg-emerald-50/75'
-                                    : row.alreadyPaid
-                                      ? 'bg-slate-50/40'
-                                      : 'hover:bg-slate-50/70'
+                                  row.isEditing
+                                    ? 'border-l-4 border-l-emerald-600 bg-emerald-50/50'
+                                    : isProofSelected
+                                      ? 'bg-emerald-50/75'
+                                      : row.isNewEmailPayment
+                                        ? 'border-l-4 border-l-amber-500 bg-amber-50/55 hover:bg-amber-50/85'
+                                        : row.alreadyPaid
+                                          ? 'bg-slate-50/40'
+                                          : 'hover:bg-slate-50/70'
                                 }`}
                               >
                                 {isManagerOrAdmin && (
@@ -1765,12 +2909,25 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                 )}
 
                                 <td className="py-3 px-4 align-top max-w-[230px]">
-                                  <div
-                                    className={`text-sm font-semibold truncate ${
-                                      isMissingSender ? 'text-amber-700' : 'text-slate-900'
-                                    }`}
-                                  >
-                                    {displaySender}
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    {row.isNewEmailPayment && (
+                                      <span
+                                        title="New unconfirmed payment email"
+                                        className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0"
+                                      />
+                                    )}
+                                    <div
+                                      className={`text-sm font-semibold truncate ${
+                                        isMissingSender ? 'text-amber-700' : 'text-slate-900'
+                                      }`}
+                                    >
+                                      {displaySender}
+                                    </div>
+                                    {row.isNewEmailPayment && (
+                                      <span className="text-[10px] font-bold uppercase tracking-wide text-amber-800 shrink-0">
+                                        New
+                                      </span>
+                                    )}
                                   </div>
                                   <div
                                     className="text-[11px] text-slate-500 truncate mt-0.5"
@@ -1800,10 +2957,10 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
 
                                 {isManagerOrAdmin && (
                                   <>
-                                    <td className="py-3 px-3 align-top min-w-[215px] space-y-1.5">
+                                    <td className="py-3 px-3 align-top min-w-[260px] space-y-1.5">
                                       <div className="flex items-center gap-1.5">
                                         <select
-                                          disabled={row.alreadyPaid}
+                                          disabled={row.alreadyPaid && !row.isEditing}
                                           value={row.selectedUid}
                                           onChange={(e) => {
                                             const nextUid = e.target.value;
@@ -1812,6 +2969,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                               [row.item.messageId]: {
                                                 ...prev[row.item.messageId],
                                                 selectedUid: nextUid,
+                                                startMonthKey: undefined,
                                                 checked: Boolean(nextUid),
                                                 rememberAlias:
                                                   Boolean(nextUid) &&
@@ -1832,7 +2990,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                         </select>
 
                                         <select
-                                          disabled={row.alreadyPaid}
+                                          disabled={row.alreadyPaid && !row.isEditing}
                                           value={row.startMonthKey}
                                           onChange={(e) =>
                                             setRowOverrides((prev) => ({
@@ -1843,7 +3001,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                               },
                                             }))
                                           }
-                                          aria-label="Payment month"
+                                          aria-label="Start month (override)"
                                           className="px-1.5 py-1 rounded-md border border-slate-300 bg-white font-mono-tabular text-[11px] font-semibold text-slate-800 disabled:opacity-60"
                                         >
                                           {Array.from(
@@ -1858,7 +3016,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                         </select>
 
                                         <select
-                                          disabled={row.alreadyPaid}
+                                          disabled={row.alreadyPaid && !row.isEditing}
                                           value={row.monthCount}
                                           onChange={(e) =>
                                             setRowOverrides((prev) => ({
@@ -1869,16 +3027,124 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                               },
                                             }))
                                           }
-                                          aria-label="Months covered"
+                                          aria-label="Months covered (override)"
                                           className="px-1 py-1 rounded-md border border-slate-300 bg-white font-mono-tabular text-[11px] font-semibold text-slate-700 disabled:opacity-60"
                                         >
-                                          {[1, 2, 3, 4, 5, 6].map((n) => (
+                                          {ROLLOVER_MONTH_COUNTS.map((n) => (
                                             <option key={n} value={n}>
                                               {n}m
                                             </option>
                                           ))}
                                         </select>
                                       </div>
+
+                                      {/* Current vs Next Unpaid Start Option when Current Month is Unpaid */}
+                                      {(!row.alreadyPaid || row.isEditing) &&
+                                        row.selectedUid &&
+                                        !row.plan.isCurrentMonthPaid && (
+                                          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                                            <span className="text-slate-500 font-medium">
+                                              Start:
+                                            </span>
+                                            <div className="inline-flex items-center p-0.5 rounded bg-slate-100 border border-slate-200">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setRowOverrides((prev) => ({
+                                                    ...prev,
+                                                    [row.item.messageId]: {
+                                                      ...prev[row.item.messageId],
+                                                      startPreference: 'current',
+                                                      startMonthKey: undefined,
+                                                    },
+                                                  }))
+                                                }
+                                                className={`px-1.5 py-0.5 rounded font-semibold transition-colors ${
+                                                  !rowOverrides[row.item.messageId]
+                                                    ?.startMonthKey &&
+                                                  row.startPreference === 'current'
+                                                    ? 'bg-white text-emerald-800 shadow-xs'
+                                                    : 'text-slate-600 hover:text-slate-900'
+                                                }`}
+                                              >
+                                                Current ({formatMonthKeyCompact(currentMonthKey)})
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setRowOverrides((prev) => ({
+                                                    ...prev,
+                                                    [row.item.messageId]: {
+                                                      ...prev[row.item.messageId],
+                                                      startPreference: 'next',
+                                                      startMonthKey: undefined,
+                                                    },
+                                                  }))
+                                                }
+                                                className={`px-1.5 py-0.5 rounded font-semibold transition-colors ${
+                                                  !rowOverrides[row.item.messageId]
+                                                    ?.startMonthKey &&
+                                                  row.startPreference === 'next'
+                                                    ? 'bg-white text-emerald-800 shadow-xs'
+                                                    : 'text-slate-600 hover:text-slate-900'
+                                                }`}
+                                              >
+                                                Next ({formatMonthKeyCompact(row.plan.firstUnpaidFromNext)})
+                                              </button>
+                                            </div>
+                                          </div>
+                                        )}
+
+                                      {/* Rolling Coverage Summary + Manager Override Reset */}
+                                      {(!row.alreadyPaid || row.isEditing) && row.selectedUid && (
+                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-600">
+                                          <span className="font-mono-tabular font-medium text-slate-700">
+                                            {formatMonthRangeSummary(row.targetMonths)}
+                                          </span>
+                                          {row.plan.remainder > 0 && (
+                                            <span className="text-amber-700 font-mono-tabular">
+                                              (+{formatCurrency(row.plan.remainder)})
+                                            </span>
+                                          )}
+                                          {row.plan.underFee && (
+                                            <span className="text-amber-700">
+                                              (&lt;{formatCurrency(monthlyFee)})
+                                            </span>
+                                          )}
+                                          {row.plan.skippedPaidCount > 0 && (
+                                            <span className="text-emerald-700">
+                                              skips paid
+                                            </span>
+                                          )}
+                                          {row.hasManualOverride && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setRowOverrides((prev) => ({
+                                                  ...prev,
+                                                  [row.item.messageId]: {
+                                                    ...prev[row.item.messageId],
+                                                    startMonthKey: undefined,
+                                                    monthCount: undefined,
+                                                  },
+                                                }))
+                                              }
+                                              className="text-emerald-700 font-semibold hover:underline"
+                                            >
+                                              Reset
+                                            </button>
+                                          )}
+                                        </div>
+                                      )}
+
+                                      {/* Confirmed Coverage Summary (when locked/confirmed) */}
+                                      {row.alreadyPaid &&
+                                        !row.isEditing &&
+                                        row.confirmedMonths.length > 0 && (
+                                          <div className="text-[11px] text-emerald-800 font-mono-tabular font-medium">
+                                            Confirmed: {formatMonthRangeSummary(row.confirmedMonths)}
+                                          </div>
+                                        )}
 
                                       <div className="flex flex-wrap items-center gap-2 text-[11px]">
                                         <span
@@ -1893,7 +3159,7 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                           {row.matchReason}
                                         </span>
 
-                                        {!row.alreadyPaid &&
+                                        {(!row.alreadyPaid || row.isEditing) &&
                                           row.selectedUid &&
                                           row.item.senderKey && (
                                             <label className="inline-flex items-center gap-1 text-slate-600 cursor-pointer">
@@ -1918,13 +3184,63 @@ export const PaymentsHub: React.FC<PaymentsHubProps> = ({
                                     </td>
 
                                     <td className="py-3 px-3 align-top text-right whitespace-nowrap">
-                                      {row.autoConfirmed || row.alreadyPaid ? (
-                                        <span
-                                          title={row.autoConfirmed ? 'Auto-confirmed' : 'Confirmed'}
-                                          className="inline-flex items-center justify-end text-emerald-700"
-                                        >
-                                          <CheckCircle2 className="w-4 h-4" />
-                                        </span>
+                                      {row.isEditing ? (
+                                        <div className="inline-flex items-center justify-end gap-1">
+                                          <button
+                                            type="button"
+                                            disabled={savingReceiptEdit || !row.selectedUid}
+                                            onClick={() => handleSaveEditedReceipt(row)}
+                                            title="Save changes"
+                                            aria-label={`Save modified payment for ${displaySender}`}
+                                            className="p-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white transition-colors disabled:opacity-50"
+                                          >
+                                            {savingReceiptEdit ? (
+                                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                            ) : (
+                                              <Check className="w-3.5 h-3.5" />
+                                            )}
+                                          </button>
+                                          {row.confirmedRecords.length > 0 && (
+                                            <button
+                                              type="button"
+                                              disabled={savingReceiptEdit}
+                                              onClick={() => handleUnconfirmReceipt(row)}
+                                              title="Undo confirmation (mark unpaid)"
+                                              aria-label={`Undo confirmation for ${displaySender}`}
+                                              className="p-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 transition-colors disabled:opacity-50"
+                                            >
+                                              <RotateCcw className="w-3.5 h-3.5" />
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            disabled={savingReceiptEdit}
+                                            onClick={() => cancelEditReceipt(row.item.messageId)}
+                                            title="Cancel edit"
+                                            aria-label="Cancel edit"
+                                            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 transition-colors disabled:opacity-50"
+                                          >
+                                            <X className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
+                                      ) : row.autoConfirmed || row.alreadyPaid ? (
+                                        <div className="inline-flex items-center justify-end gap-1">
+                                          <span
+                                            title={row.autoConfirmed ? 'Auto-confirmed' : 'Confirmed'}
+                                            className="inline-flex items-center text-emerald-700"
+                                          >
+                                            <CheckCircle2 className="w-4 h-4" />
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => startEditReceipt(row)}
+                                            title="Modify confirmed payment"
+                                            aria-label={`Modify confirmed payment for ${displaySender}`}
+                                            className="p-1 rounded-md text-slate-400 hover:text-emerald-700 hover:bg-slate-100 transition-colors"
+                                          >
+                                            <Pencil className="w-3.5 h-3.5" />
+                                          </button>
+                                        </div>
                                       ) : row.selectedUid ? (
                                         <button
                                           type="button"

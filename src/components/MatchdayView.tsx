@@ -1,6 +1,17 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
-import { AlertTriangle, Calendar, CheckCircle2, Clock, MapPin, Users, XCircle } from 'lucide-react';
+import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
+import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  Lock,
+  MapPin,
+  Users,
+  XCircle,
+} from 'lucide-react';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   ClubPayment,
   ClubSettings,
@@ -91,15 +102,14 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
   const onlyGoalieCount = confirmedVotes.filter((v) => v.goalieOption === 'only_goalie').length;
   const willingGoalieCount = confirmedVotes.filter((v) => v.goalieOption === 'willing').length;
 
-  const isManagerOrAdmin = profile.role === 'manager' || profile.role === 'admin';
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 15_000);
     return () => window.clearInterval(timer);
   }, []);
-  const { canJoin, canWithdraw } = activeMatch
+  const { canJoin, canWithdraw, isLocked, isReopened } = activeMatch
     ? getAttendanceWindow(activeMatch, now)
-    : { canJoin: false, canWithdraw: false };
+    : { canJoin: false, canWithdraw: false, isLocked: false, isReopened: false };
 
   const matchMonthKey = activeMatch ? getMonthKey(activeMatch.kickoffIso) : getMonthKey();
   const hasPaidForMatchMonth = payments.some(
@@ -110,28 +120,82 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
     if (!activeMatch) return;
     setError(null);
     setNotice(null);
+
+    const nowMs = Date.now();
+    const windowState = getAttendanceWindow(activeMatch, nowMs);
+    if (activeMatch.status === 'completed' || nowMs >= Date.parse(activeMatch.kickoffIso)) {
+      setError('This match has already started.');
+      return;
+    }
+    if (windowState.isLocked || !windowState.canWithdraw) {
+      setError('The poll deadline has passed and voting is locked. A manager can reopen it from the Match tab.');
+      return;
+    }
+    if (attending === true && !windowState.canJoin) {
+      setError('The attendance poll is closed.');
+      return;
+    }
     if (attending && !hasPaidForMatchMonth) {
       setError(`Club Fee Notice: You have to pay first for ${matchMonthKey} before joining this match. Please contact a club manager or admin.`);
       return;
     }
+
     setSubmitting(true);
     try {
-      const token = await user.getIdToken();
-      const response = await fetch('/api/attendance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ matchId: activeMatch.id, attending, goalieOption: chosenGoalie }),
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => null);
-        throw new Error(body?.error || 'Could not update attendance.');
+      const voteRef = doc(db, 'matches', activeMatch.id, 'votes', user.uid);
+      const batch = writeBatch(db);
+
+      if (attending === null) {
+        batch.delete(voteRef);
+      } else {
+        const keepJoinedAt = Boolean(myVote?.attending && attending && myVote.joinedAt);
+        const playerName = `${profile.firstName} ${profile.lastName}`.trim().slice(0, 100) || 'Club Member';
+        batch.set(voteRef, {
+          uid: user.uid,
+          matchId: activeMatch.id,
+          attending,
+          goalieOption: attending ? chosenGoalie : 'none',
+          playerName,
+          joinedAt: attending ? (keepJoinedAt ? myVote!.joinedAt : serverTimestamp()) : null,
+          updatedAt: serverTimestamp(),
+        });
       }
+
+      if (attending !== true && isUserConfirmed && waitlistedVotes.length > 0) {
+        const promoted = waitlistedVotes[0];
+        if (playersById.has(promoted.uid)) {
+          const notifId = `notif_${Date.now()}_${promoted.uid.slice(0, 12)}`;
+          const matchTitle = formatMatchDisplayTitle(activeMatch).slice(0, 120);
+          batch.set(doc(db, 'notifications', notifId), {
+            id: notifId,
+            recipientUid: promoted.uid,
+            matchId: activeMatch.id,
+            matchTitle,
+            type: 'waitlist_promoted',
+            message: `A spot opened up for ${matchTitle}! You have been moved off the waiting list into the confirmed lineup.`,
+            read: false,
+            createdBy: user.uid,
+            createdAt: serverTimestamp(),
+          });
+        }
+      }
+
+      await batch.commit();
+
       if (attending === null) setGoalieOption('none');
       if (attending && !isUserConfirmed && isMatchFull) {
         setNotice(`You joined the waiting list. The match is currently full (limit ${maxPlayers}).`);
       }
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Could not update attendance.');
+    } catch (err) {
+      try {
+        handleFirestoreError(
+          err,
+          attending === null ? OperationType.DELETE : OperationType.WRITE,
+          `matches/${activeMatch.id}/votes/${user.uid}`
+        );
+      } catch (wrapped) {
+        setError(wrapped instanceof Error ? wrapped.message : 'Could not update attendance.');
+      }
     } finally {
       setSubmitting(false);
     }
@@ -166,13 +230,37 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
       <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1.5">
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
-            <span className={isMatchFull ? 'text-amber-700 font-semibold' : 'text-emerald-700 font-semibold'}>
-              {!canJoin ? 'Poll Closed' : isMatchFull ? 'Waitlist Open' : 'Open'}
+            <span
+              className={`inline-flex items-center gap-1 font-semibold ${
+                isLocked
+                  ? 'text-rose-700'
+                  : !canJoin
+                    ? 'text-slate-600'
+                    : isMatchFull
+                      ? 'text-amber-700'
+                      : 'text-emerald-700'
+              }`}
+            >
+              {isLocked && <Lock className="w-3 h-3" />}
+              {isLocked
+                ? 'Poll Locked'
+                : !canJoin
+                  ? 'Poll Closed'
+                  : isReopened
+                    ? 'Reopened'
+                    : isMatchFull
+                      ? 'Waitlist Open'
+                      : 'Open'}
             </span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1">
               <Calendar className="w-3.5 h-3.5 text-slate-400" />
               {hasCustomTitle ? formatShortDateTime(activeMatch.kickoffIso) : kickoffTimeStr}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1">
+              <Clock className="w-3.5 h-3.5 text-slate-400" />
+              Deadline {formatShortDateTime(activeMatch.pollLocksAtIso)}
             </span>
             <span aria-hidden="true">·</span>
             <span className="inline-flex items-center gap-1">
@@ -226,7 +314,19 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
       )}
 
       {/* Compact Fit-Content Voting Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl px-3.5 py-2.5 w-fit max-w-full space-y-2">
+      <div
+        className={`rounded-xl px-3.5 py-2.5 w-fit max-w-full space-y-2 border transition-all ${
+          !myVote && canJoin
+            ? 'bg-amber-50/75 border-amber-300 ring-2 ring-amber-400/40 shadow-xs'
+            : 'bg-white border-slate-200'
+        }`}
+      >
+        {!myVote && canJoin && (
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900">
+            <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
+            <span>You haven&apos;t voted yet — choose Attend or Out</span>
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2.5">
           <div
             role="group"
@@ -243,6 +343,7 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
                 <button
                   key={opt.id}
                   type="button"
+                  disabled={submitting || !canJoin}
                   onClick={() => {
                     setGoalieOption(opt.id);
                     if (myVote?.attending) {
@@ -252,7 +353,7 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
                   title={opt.title}
                   aria-label={opt.title}
                   aria-pressed={isSelected}
-                  className={`px-2 py-1.5 rounded-md transition-colors inline-flex items-center justify-center gap-0.5 ${
+                  className={`px-2 py-1.5 rounded-md transition-colors inline-flex items-center justify-center gap-0.5 disabled:opacity-45 disabled:cursor-not-allowed ${
                     isSelected
                       ? 'bg-white text-emerald-700 shadow-xs ring-1 ring-slate-200/80'
                       : 'text-slate-500 hover:text-slate-800'
@@ -288,7 +389,7 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
                 disabled={submitting || !canJoin}
                 aria-pressed={Boolean(myVote?.attending)}
                 onClick={() => castVote(true, goalieOption)}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all inline-flex items-center gap-1.5 whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
                   myVote?.attending
                     ? isUserWaitlisted
                       ? 'bg-amber-600 text-white shadow-xs'
@@ -309,7 +410,7 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
                 disabled={submitting || !canWithdraw}
                 aria-pressed={Boolean(myVote && !myVote.attending)}
                 onClick={() => castVote(false, 'none')}
-                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all inline-flex items-center gap-1.5 whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-all inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
                   myVote && !myVote.attending
                     ? 'bg-slate-900 text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
@@ -327,13 +428,22 @@ export const MatchdayView: React.FC<MatchdayViewProps> = ({
                 onClick={handleUnvote}
                 title="Clear vote"
                 aria-label="Clear vote"
-                className="px-2 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors whitespace-nowrap"
+                className="px-2 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 Clear
               </button>
             )}
           </div>
         </div>
+
+        {isLocked && (
+          <div className="px-2.5 py-2 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-900 flex items-center gap-1.5">
+            <Lock className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+            <span>
+              Poll locked (deadline: {formatShortDateTime(activeMatch.pollLocksAtIso)}). Ask a manager if you need it reopened.
+            </span>
+          </div>
+        )}
 
         {!hasPaidForMatchMonth && (
           <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">

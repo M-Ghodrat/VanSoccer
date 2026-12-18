@@ -23,12 +23,14 @@ import {
   CalendarCheck,
   Check,
   CheckCircle2,
+  ChevronRight,
   ClipboardList,
   DollarSign,
   Loader2,
   LogOut,
   Megaphone,
   Menu,
+  Newspaper,
   PanelLeftClose,
   PanelLeftOpen,
   Scale,
@@ -49,8 +51,8 @@ import {
   ClubSettings,
   DEFAULT_RIBBON_CONFIG,
   DropInMatch,
-  EducationPost,
   getPlayerBusinesses,
+  isPlayerTechnicalCommittee,
   MatchVote,
   PaymentSenderAlias,
   PlayerPhotoSubmission,
@@ -62,7 +64,9 @@ import {
 import {
   DEFAULT_CLUB_SETTINGS,
   DEFAULT_MAX_PLAYERS,
+  DEFAULT_MONTHLY_FEE,
   formatMatchDisplayTitle,
+  getAttendanceWindow,
   getMonthKey,
   isRedundantMatchTitle,
   partitionAttendingVotes,
@@ -72,12 +76,20 @@ import { AuthGate } from './components/AuthGate';
 import { MatchdayView } from './components/MatchdayView';
 import { MatchesView } from './components/MatchesView';
 import { StatsView } from './components/StatsView';
-import { EducationView } from './components/EducationView';
 import { ClubRibbon } from './components/ClubRibbon';
 import { ClubBrandMark } from './components/ClubBrandMark';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { clearGmailAccessToken } from './utils/gmailAuth';
+import {
+  clearGmailAccessToken,
+  fetchGmailFullMessagesPage,
+  getGmailAccessToken,
+  subscribeGmailToken,
+} from './utils/gmailAuth';
+import {
+  ExtractedEmailPayment,
+  extractPaymentFromGmailDetail,
+} from './utils/gmailPayments';
 import { formatPhoneNumber } from './utils/phone';
 
 const ProfileView = lazy(() => import('./components/ProfileView').then((module) => ({ default: module.ProfileView })));
@@ -96,6 +108,7 @@ type AppTab =
   | 'stats'
   | 'directory'
   | 'education'
+  | 'news'
   | 'conduct'
   | 'ratings'
   | 'payments'
@@ -132,7 +145,6 @@ export default function App() {
   const [payments, setPayments] = useState<ClubPayment[]>([]);
   const [paymentsLoaded, setPaymentsLoaded] = useState(false);
   const [activeMatchVotes, setActiveMatchVotes] = useState<MatchVote[]>([]);
-  const [educationPosts, setEducationPosts] = useState<EducationPost[]>([]);
   const [ratings, setRatings] = useState<PlayerRating[]>([]);
   const [allPrivateInfos, setAllPrivateInfos] = useState<PlayerPrivateInfo[]>([]);
   const [paymentAliases, setPaymentAliases] = useState<PaymentSenderAlias[]>([]);
@@ -141,9 +153,15 @@ export default function App() {
 
   const [isAdminFlag, setIsAdminFlag] = useState(false);
   const [isManagerFlag, setIsManagerFlag] = useState(false);
+  const [isTechCommitteeFlag, setIsTechCommitteeFlag] = useState(false);
   const lastAuthUid = useRef<string | null>(null);
   const [memberUid, setMemberUid] = useState<string | null>(null);
   const [membershipCheckedUid, setMembershipCheckedUid] = useState<string | null>(null);
+  const [gmailAccessToken, setGmailAccessToken] = useState<string | null>(() =>
+    getGmailAccessToken()
+  );
+  const [cachedEmailReceipts, setCachedEmailReceipts] = useState<ExtractedEmailPayment[]>([]);
+  const lastReceiptPollRef = useRef<number>(0);
 
   // Auth + ID token listener (tracks emailVerified transitions cleanly)
   useEffect(() => {
@@ -164,6 +182,7 @@ export default function App() {
         setMembershipCheckedUid(null);
         setIsAdminFlag(false);
         setIsManagerFlag(false);
+        setIsTechCommitteeFlag(false);
       }
       if (!firebaseUser || !verified) return;
 
@@ -273,6 +292,16 @@ export default function App() {
 
     unsubs.push(
       onSnapshot(
+        doc(db, 'technical_committee', user.uid),
+        (snap) => {
+          setIsTechCommitteeFlag(snap.exists());
+        },
+        () => setIsTechCommitteeFlag(false)
+      )
+    );
+
+    unsubs.push(
+      onSnapshot(
         doc(db, 'members', user.uid),
         (snap) => {
           setMemberUid(snap.exists() ? user.uid : null);
@@ -301,8 +330,11 @@ export default function App() {
 
   const isManagerOrAdmin = effectiveRole === 'manager' || effectiveRole === 'admin';
   const isAdmin = effectiveRole === 'admin';
+  const isTechnicalCommittee = isManagerOrAdmin || isTechCommitteeFlag;
 
-  const isApprovedMember = Boolean(user && isEmailVerified && (memberUid === user.uid || isManagerOrAdmin));
+  const isApprovedMember = Boolean(
+    user && isEmailVerified && (memberUid === user.uid || isManagerOrAdmin || isTechnicalCommittee)
+  );
 
   useEffect(() => {
     setPaymentsLoaded(false);
@@ -374,25 +406,6 @@ export default function App() {
 
     unsubs.push(
       onSnapshot(
-        query(
-          collection(db, 'education_posts'),
-          where('category', 'in', ['Tactics', 'Positioning', 'Conditioning', 'Rules & Fair Play'])
-        ),
-        (snap) => {
-          const items = snap.docs.map((d) => d.data() as EducationPost);
-          items.sort((a, b) => {
-            const ta = (a.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-            const tb = (b.createdAt as { toMillis?: () => number } | undefined)?.toMillis?.() ?? 0;
-            return tb - ta;
-          });
-          setEducationPosts(items);
-        },
-        (err) => handleFirestoreError(err, OperationType.LIST, 'education_posts')
-      )
-    );
-
-    unsubs.push(
-      onSnapshot(
         isManagerOrAdmin
           ? collection(db, 'payments')
           : query(collection(db, 'payments'), where('uid', '==', user.uid)),
@@ -428,7 +441,7 @@ export default function App() {
       )
     );
 
-    if (isManagerOrAdmin) unsubs.push(
+    unsubs.push(
       onSnapshot(
         query(collection(db, 'player_ratings'), where('skill', '>=', 0), where('skill', '<=', 100)),
         (snap) => {
@@ -560,6 +573,68 @@ export default function App() {
     return pendingInSubmissions.length + orphanedPending.length;
   }, [isAdmin, allPhotoSubmissions, players]);
 
+  // Track Gmail token and background-check new payment emails for managers/admins
+  useEffect(() => {
+    return subscribeGmailToken((token) => {
+      setGmailAccessToken(token);
+      if (!token) {
+        setCachedEmailReceipts([]);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!user || !isEmailVerified || !isManagerOrAdmin || !gmailAccessToken) return;
+    let cancelled = false;
+    const fee = settings.monthlyFee ?? DEFAULT_MONTHLY_FEE;
+
+    const pollReceipts = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastReceiptPollRef.current < 25_000) return;
+      lastReceiptPollRef.current = now;
+      try {
+        const res = await fetchGmailFullMessagesPage(gmailAccessToken, { maxResults: 25 });
+        if (cancelled) return;
+        const parsed = res.messages.map((detail) => extractPaymentFromGmailDetail(detail, fee));
+        setCachedEmailReceipts(parsed);
+      } catch {
+        // Silent background check; token expiration is handled by gmailAuth listener
+      }
+    };
+
+    void pollReceipts(true);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void pollReceipts(false);
+      }
+    }, 90_000);
+    const onFocus = () => void pollReceipts(false);
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [user, isEmailVerified, isManagerOrAdmin, gmailAccessToken, settings.monthlyFee]);
+
+  const importedPaymentMsgIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const pay of payments) {
+      if (pay.paid && pay.gmailMessageId) {
+        set.add(pay.gmailMessageId);
+      }
+    }
+    return set;
+  }, [payments]);
+
+  const newEmailPaymentCount = useMemo(() => {
+    if (!isManagerOrAdmin || !gmailAccessToken) return 0;
+    return cachedEmailReceipts.filter(
+      (r) => r.isPayment && !importedPaymentMsgIds.has(r.messageId)
+    ).length;
+  }, [isManagerOrAdmin, gmailAccessToken, cachedEmailReceipts, importedPaymentMsgIds]);
+
   // Ensure unpaid members are removed from active match Coming votes & team sheets
   useEffect(() => {
     if (
@@ -661,7 +736,10 @@ export default function App() {
     }
 
     const managerOnlyTabs: AppTab[] = ['lineup', 'payments', 'setting'];
-    if (!isManagerOrAdmin && managerOnlyTabs.includes(activeTab)) {
+    const closedTabs: AppTab[] = ['education', 'news'];
+    if (closedTabs.includes(activeTab)) {
+      setActiveTab(isManagerOrAdmin ? 'lineup' : 'matchday');
+    } else if (!isManagerOrAdmin && managerOnlyTabs.includes(activeTab)) {
       setActiveTab('matchday');
     } else if (!isAdmin && (activeTab === 'admin' || activeTab === 'ribbon')) {
       setActiveTab(isManagerOrAdmin ? 'lineup' : 'matchday');
@@ -713,8 +791,19 @@ export default function App() {
   }
 
   const effectiveProfile: PlayerProfile | null = myProfile
-    ? { ...myProfile, role: effectiveRole }
+    ? { ...myProfile, role: effectiveRole, isTechnicalCommittee }
     : null;
+
+  const technicalCommitteeIds = new Set<string>();
+  for (const p of players) {
+    if (!isTestPlayerUid(p.uid) && isPlayerTechnicalCommittee(p)) {
+      technicalCommitteeIds.add(p.uid);
+    }
+  }
+  if (isTechnicalCommittee && user) {
+    technicalCommitteeIds.add(user.uid);
+  }
+  const technicalCommitteeCount = technicalCommitteeIds.size;
 
   const navItems: {
     id: AppTab;
@@ -722,27 +811,29 @@ export default function App() {
     icon: React.ComponentType<{ className?: string }>;
     visible: boolean;
     disabled?: boolean;
+    comingSoon?: boolean;
+    section: 'club' | 'ops' | 'upcoming';
     tier: 'player' | 'manager' | 'admin';
   }[] = [
-    { id: 'lineup', label: 'Match', icon: ClipboardList, visible: isManagerOrAdmin, tier: 'manager' },
-    { id: 'matchday', label: 'Matchday', icon: CalendarCheck, visible: true, tier: 'player' },
-    { id: 'matches', label: 'Matches Archive', icon: Archive, visible: true, tier: 'player' },
-    { id: 'stats', label: 'Stats', icon: BarChart3, visible: true, tier: 'player' },
-    { id: 'ratings', label: 'Player Cards', icon: Award, visible: true, tier: 'player' },
-    { id: 'payments', label: 'Payments', icon: DollarSign, visible: isManagerOrAdmin, tier: 'manager' },
-    { id: 'setting', label: 'Setting', icon: Settings, visible: isManagerOrAdmin, tier: 'manager' },
-    { id: 'education', label: 'Education', icon: BookOpen, visible: true, tier: 'player' },
-    { id: 'conduct', label: 'Code of Conduct', icon: Scale, visible: true, tier: 'player' },
-    { id: 'directory', label: 'Business Directory', icon: Briefcase, visible: true, tier: 'player' },
-    { id: 'admin', label: 'Admin', icon: Shield, visible: isAdmin, tier: 'admin' },
-    { id: 'ribbon', label: 'Ads & Notices', icon: Megaphone, visible: isAdmin, tier: 'admin' },
+    { id: 'matchday', label: 'Matchday', icon: CalendarCheck, visible: true, section: 'club', tier: 'player' },
+    { id: 'matches', label: 'Matches Archive', icon: Archive, visible: true, section: 'club', tier: 'player' },
+    { id: 'stats', label: 'Stats', icon: BarChart3, visible: true, section: 'club', tier: 'player' },
+    { id: 'ratings', label: 'Player Cards', icon: Award, visible: true, section: 'club', tier: 'player' },
+    { id: 'conduct', label: 'Code of Conduct', icon: Scale, visible: true, section: 'club', tier: 'player' },
+    { id: 'directory', label: 'Business Directory', icon: Briefcase, visible: true, section: 'club', tier: 'player' },
+    { id: 'lineup', label: 'Match', icon: ClipboardList, visible: isManagerOrAdmin, section: 'ops', tier: 'manager' },
+    { id: 'payments', label: 'Payments', icon: DollarSign, visible: isManagerOrAdmin, section: 'ops', tier: 'manager' },
+    { id: 'setting', label: 'Setting', icon: Settings, visible: isManagerOrAdmin, section: 'ops', tier: 'manager' },
+    { id: 'ribbon', label: 'Ads & Notices', icon: Megaphone, visible: isAdmin, section: 'ops', tier: 'admin' },
+    { id: 'admin', label: 'Admin', icon: Shield, visible: isAdmin, section: 'ops', tier: 'admin' },
+    { id: 'news', label: 'News', icon: Newspaper, visible: true, disabled: true, comingSoon: true, section: 'upcoming', tier: 'player' },
+    { id: 'education', label: 'Education', icon: BookOpen, visible: true, disabled: true, comingSoon: true, section: 'upcoming', tier: 'player' },
   ];
 
   const visibleNavItems = navItems.filter((item) => item.visible);
   const activeNavItem =
-    activeTab === 'profile'
-      ? { label: 'Profile' }
-      : visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0];
+    visibleNavItems.find((item) => item.id === activeTab) || visibleNavItems[0];
+  const activePageLabel = activeTab === 'profile' ? 'Profile' : activeNavItem?.label;
 
   const unreadNotifications = notifications.filter((n) => !n.read);
 
@@ -758,13 +849,22 @@ export default function App() {
     Boolean(effectiveProfile) &&
     Boolean(activeMatch) &&
     activeMatch?.status !== 'completed' &&
-    !myVoteOnActiveMatch;
+    !myVoteOnActiveMatch &&
+    Boolean(activeMatch && getAttendanceWindow(activeMatch, Date.now()).canJoin);
 
   const showPhotoNotice =
     Boolean(effectiveProfile) &&
     effectiveProfile?.photoStatus !== 'approved';
 
+  const sidebarAvatarUrl =
+    effectiveProfile?.photoStatus === 'pending' && myPhotoSubmission?.pendingPhotoData
+      ? myPhotoSubmission.pendingPhotoData
+      : effectiveProfile?.approvedPhotoUrl || myPhotoSubmission?.pendingPhotoData || '';
+
   const handleSelectTab = (tabId: AppTab) => {
+    if (tabId === 'education' || tabId === 'news') {
+      return;
+    }
     if (activeTab === 'ribbon' && tabId !== 'ribbon' && ribbonHasUnsavedChanges) {
       setPendingTabTarget(tabId);
       setMobileMenuOpen(false);
@@ -812,7 +912,7 @@ export default function App() {
     isDisabled: boolean
   ) => {
     if (isDisabled) {
-      return 'text-slate-300 cursor-not-allowed border border-transparent';
+      return 'text-slate-400 cursor-not-allowed border border-transparent';
     }
     return isActive
       ? 'bg-emerald-50 text-emerald-800 font-semibold border border-emerald-200/70'
@@ -824,7 +924,7 @@ export default function App() {
     isActive: boolean,
     isDisabled: boolean
   ) => {
-    if (isDisabled) return 'text-slate-300';
+    if (isDisabled) return 'text-slate-400';
     return isActive ? 'text-emerald-700' : 'text-slate-500';
   };
 
@@ -853,7 +953,9 @@ export default function App() {
               className="relative p-2 rounded-lg text-slate-700 hover:bg-slate-100 transition-colors"
             >
               <Menu className="w-5 h-5" />
-              {isAdmin && pendingPhotosCount > 0 && (
+              {((isAdmin && pendingPhotosCount > 0) ||
+                (isManagerOrAdmin && newEmailPaymentCount > 0) ||
+                showUnvotedNotice) && (
                 <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-white animate-pulse" />
               )}
             </button>
@@ -868,7 +970,7 @@ export default function App() {
               <>
                 <ClubBrandMark showWordmark={false} size="sm" />
                 <span className="font-display text-base font-bold tracking-tight text-slate-900 truncate">
-                  {activeNavItem?.label}
+                  {activePageLabel}
                 </span>
               </>
             ) : (
@@ -914,103 +1016,46 @@ export default function App() {
               </button>
             </div>
 
-            <nav className="flex-1 p-2.5 space-y-1 overflow-y-auto">
-              {visibleNavItems.map((item) => {
-                const Icon = item.icon;
-                const isActive = activeTab === item.id;
-                const isDisabled = Boolean(item.disabled);
-                const showAdminPhotoBadge = item.id === 'admin' && pendingPhotosCount > 0;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={isDisabled}
-                    aria-disabled={isDisabled || undefined}
-                    onClick={() => {
-                      if (!isDisabled) handleSelectTab(item.id);
-                    }}
-                    className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-sm transition-colors ${getNavButtonClasses(
-                      item.tier,
-                      isActive,
-                      isDisabled
-                    )}`}
-                  >
-                    <span className="flex items-center gap-3 min-w-0">
-                      <span className="relative">
-                        <Icon
-                          className={`w-4 h-4 shrink-0 ${getNavIconClasses(
-                            item.tier,
-                            isActive,
-                            isDisabled
-                          )}`}
-                        />
-                        {showAdminPhotoBadge && (
-                          <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-amber-500 animate-pulse ring-1 ring-white" />
-                        )}
-                      </span>
-                      <span className="truncate">{item.label}</span>
-                    </span>
-                    <span className="flex items-center gap-1.5 shrink-0">
-                      {showAdminPhotoBadge && (
-                        <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-500 text-white font-mono-tabular animate-pulse leading-none">
-                          {pendingPhotosCount}
-                        </span>
-                      )}
-                      {item.tier === 'manager' && (
-                        <span
-                          className={`text-[9px] font-mono-tabular font-bold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
-                            isActive
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-100 text-slate-500'
-                          }`}
-                        >
-                          MGR
-                        </span>
-                      )}
-                      {item.tier === 'admin' && (
-                        <span
-                          className={`text-[9px] font-mono-tabular font-bold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
-                            isActive
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          ADM
-                        </span>
-                      )}
-                    </span>
-                  </button>
-                );
-              })}
-            </nav>
-
-            <div className="p-3 border-t border-slate-200 flex items-center justify-between gap-2">
+            {/* Merged Top Profile Card */}
+            <div className="px-2.5 py-2.5 border-b border-slate-100 shrink-0">
               <button
                 type="button"
                 onClick={() => handleSelectTab('profile')}
                 title="Open Profile"
-                className={`flex items-center gap-2.5 min-w-0 flex-1 text-left p-1 rounded-lg transition-colors ${
-                  activeTab === 'profile' ? 'bg-emerald-50 ring-1 ring-emerald-200' : 'hover:bg-slate-50'
+                className={`group w-full flex items-center gap-2.5 p-2 rounded-xl text-left transition-all border ${
+                  activeTab === 'profile'
+                    ? 'bg-emerald-50/90 border-emerald-200/90 shadow-2xs'
+                    : 'bg-slate-50/70 border-slate-200/70 hover:bg-slate-100/80 hover:border-slate-300/70'
                 }`}
               >
-                {effectiveProfile.approvedPhotoUrl ? (
+                {sidebarAvatarUrl ? (
                   <img
-                    src={effectiveProfile.approvedPhotoUrl}
+                    src={sidebarAvatarUrl}
                     alt={effectiveProfile.firstName}
-                    className="w-7 h-7 rounded-full object-cover border border-slate-200 shrink-0"
+                    className={`w-9 h-9 rounded-full object-cover shrink-0 ${
+                      activeTab === 'profile'
+                        ? 'ring-2 ring-emerald-500/40'
+                        : 'ring-1 ring-slate-200'
+                    }`}
                   />
                 ) : (
-                  <span className="w-7 h-7 rounded-full bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold flex items-center justify-center shrink-0">
+                  <span
+                    className={`w-9 h-9 rounded-full bg-white text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 ${
+                      activeTab === 'profile'
+                        ? 'ring-2 ring-emerald-500/40 text-emerald-800'
+                        : 'ring-1 ring-slate-200'
+                    }`}
+                  >
                     {userInitials}
                   </span>
                 )}
                 <span className="min-w-0 flex-1 flex flex-col">
-                  <span className="text-xs font-semibold text-slate-800 truncate leading-tight">
+                  <span className="text-[13px] font-semibold text-slate-900 truncate leading-tight">
                     {effectiveProfile.firstName} {effectiveProfile.lastName}
                   </span>
                   {myBusinesses.length > 0 ? (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700 leading-tight mt-0.5 truncate">
-                      <Briefcase className="w-2.5 h-2.5 shrink-0" />
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 leading-tight mt-0.5 truncate">
+                      <Briefcase className="w-3 h-3 shrink-0" />
                       <span className="truncate">
                         {myBusinesses.length === 1
                           ? myBusinesses[0].businessName
@@ -1018,21 +1063,130 @@ export default function App() {
                       </span>
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-700 leading-tight mt-0.5 truncate">
-                      <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-amber-600" />
-                      <span className="truncate">Business not set</span>
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 leading-tight mt-0.5 truncate">
+                      <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
+                      <span className="truncate">Add business</span>
                     </span>
                   )}
                 </span>
+                <ChevronRight
+                  className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                    activeTab === 'profile'
+                      ? 'text-emerald-600'
+                      : 'text-slate-400 group-hover:text-slate-600 group-hover:translate-x-0.5'
+                  }`}
+                />
               </button>
+            </div>
+
+            <nav className="flex-1 px-2.5 py-2 space-y-0.5 overflow-y-auto">
+              {visibleNavItems.map((item, idx) => {
+                const prevSection = idx > 0 ? visibleNavItems[idx - 1].section : item.section;
+                const showDivider = idx > 0 && prevSection !== item.section;
+                const Icon = item.icon;
+                const isActive = activeTab === item.id;
+                const isDisabled = Boolean(item.disabled);
+                const showAdminPhotoBadge = item.id === 'admin' && pendingPhotosCount > 0;
+                const showNewPaymentBadge = item.id === 'payments' && newEmailPaymentCount > 0;
+                const showVoteHighlight = item.id === 'matchday' && showUnvotedNotice;
+                const badgeCount = showAdminPhotoBadge
+                  ? pendingPhotosCount
+                  : showNewPaymentBadge
+                    ? newEmailPaymentCount
+                    : 0;
+                return (
+                  <React.Fragment key={item.id}>
+                    {showDivider && <div className="my-1.5 mx-1 border-t border-slate-100" />}
+                    <button
+                      type="button"
+                      disabled={isDisabled}
+                      aria-disabled={isDisabled || undefined}
+                      onClick={() => {
+                        if (!isDisabled) handleSelectTab(item.id);
+                      }}
+                      className={`group w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-[13px] transition-all ${
+                        showVoteHighlight
+                          ? 'bg-amber-50 text-amber-900 font-semibold border border-amber-300 shadow-2xs hover:bg-emerald-600 hover:text-white hover:border-emerald-600'
+                          : getNavButtonClasses(item.tier, isActive, isDisabled)
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <span className="relative">
+                          <Icon
+                            className={`w-4 h-4 shrink-0 transition-colors ${
+                              showVoteHighlight
+                                ? 'text-amber-600 group-hover:text-white'
+                                : getNavIconClasses(item.tier, isActive, isDisabled)
+                            }`}
+                          />
+                          {(badgeCount > 0 || showVoteHighlight) && (
+                            <span className="absolute -top-1 -right-1 w-2 h-2 rounded-full bg-amber-500 animate-pulse ring-1 ring-white group-hover:bg-white" />
+                          )}
+                        </span>
+                        {showVoteHighlight ? (
+                          <span className="truncate">
+                            <span className="group-hover:hidden">{item.label}</span>
+                            <span className="hidden group-hover:inline">Vote Now →</span>
+                          </span>
+                        ) : (
+                          <span className="truncate">{item.label}</span>
+                        )}
+                      </span>
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {item.comingSoon && (
+                          <span className="text-[9px] font-mono-tabular font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/80 shrink-0">
+                            Coming Soon
+                          </span>
+                        )}
+                        {showVoteHighlight && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded-full bg-amber-500 text-white group-hover:bg-white/20 group-hover:text-white animate-pulse leading-none">
+                            Vote
+                          </span>
+                        )}
+                        {badgeCount > 0 && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-500 text-white font-mono-tabular animate-pulse leading-none">
+                            {badgeCount}
+                          </span>
+                        )}
+                        {item.tier === 'manager' && (
+                          <span
+                            className={`text-[9px] font-mono-tabular font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
+                              isActive
+                                ? 'bg-emerald-100/80 text-emerald-800'
+                                : 'bg-slate-100/80 text-slate-400'
+                            }`}
+                          >
+                            MGR
+                          </span>
+                        )}
+                        {item.tier === 'admin' && (
+                          <span
+                            className={`text-[9px] font-mono-tabular font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
+                              isActive
+                                ? 'bg-emerald-100/80 text-emerald-800'
+                                : 'bg-slate-100/80 text-slate-400'
+                            }`}
+                          >
+                            ADM
+                          </span>
+                        )}
+                      </span>
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+            </nav>
+
+            <div className="p-2.5 border-t border-slate-100 shrink-0">
               <button
                 type="button"
                 onClick={handleSignOut}
                 aria-label="Sign Out"
                 title="Sign Out"
-                className="p-2 rounded-lg text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors shrink-0"
+                className="w-full flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors"
               >
-                <LogOut className="w-4 h-4" />
+                <LogOut className="w-3.5 h-3.5" />
+                <span>Sign Out</span>
               </button>
             </div>
           </aside>
@@ -1047,7 +1201,7 @@ export default function App() {
       >
         {/* Brand + Collapse Toggle */}
         <div
-          className={`h-14 border-b border-slate-200 flex items-center shrink-0 ${
+          className={`h-14 border-b border-slate-100 flex items-center shrink-0 ${
             sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3.5'
           }`}
         >
@@ -1074,89 +1228,220 @@ export default function App() {
           )}
         </div>
 
+        {/* Merged Top Profile Card */}
+        {effectiveProfile && (
+          <div className={`border-b border-slate-100 shrink-0 ${sidebarCollapsed ? 'p-2 flex justify-center' : 'px-2.5 py-2.5'}`}>
+            <button
+              type="button"
+              onClick={() => handleSelectTab('profile')}
+              aria-label="Open Profile"
+              title={`${effectiveProfile.firstName} ${effectiveProfile.lastName} — ${
+                myBusinesses.length > 0
+                  ? myBusinesses.length === 1
+                    ? myBusinesses[0].businessName
+                    : `${myBusinesses.length} businesses`
+                  : 'Add business'
+              }`}
+              className={`group flex items-center text-left transition-all border ${
+                sidebarCollapsed
+                  ? 'justify-center p-1 rounded-xl'
+                  : 'w-full gap-2.5 p-2 rounded-xl'
+              } ${
+                activeTab === 'profile'
+                  ? 'bg-emerald-50/90 border-emerald-200/90 shadow-2xs'
+                  : 'bg-slate-50/70 border-slate-200/70 hover:bg-slate-100/80 hover:border-slate-300/70'
+              }`}
+            >
+              {sidebarAvatarUrl ? (
+                <img
+                  src={sidebarAvatarUrl}
+                  alt={effectiveProfile.firstName}
+                  className={`w-9 h-9 rounded-full object-cover shrink-0 ${
+                    activeTab === 'profile'
+                      ? 'ring-2 ring-emerald-500/40'
+                      : 'ring-1 ring-slate-200'
+                  }`}
+                />
+              ) : (
+                <span
+                  className={`w-9 h-9 rounded-full bg-white text-slate-700 text-xs font-bold flex items-center justify-center shrink-0 ${
+                    activeTab === 'profile'
+                      ? 'ring-2 ring-emerald-500/40 text-emerald-800'
+                      : 'ring-1 ring-slate-200'
+                  }`}
+                >
+                  {userInitials}
+                </span>
+              )}
+              {!sidebarCollapsed && (
+                <>
+                  <span className="min-w-0 flex-1 flex flex-col">
+                    <span className="text-[13px] font-semibold text-slate-900 truncate leading-tight">
+                      {effectiveProfile.firstName} {effectiveProfile.lastName}
+                    </span>
+                    {myBusinesses.length > 0 ? (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 leading-tight mt-0.5 truncate">
+                        <Briefcase className="w-3 h-3 shrink-0" />
+                        <span className="truncate">
+                          {myBusinesses.length === 1
+                            ? myBusinesses[0].businessName
+                            : `${myBusinesses.length} businesses`}
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 leading-tight mt-0.5 truncate">
+                        <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
+                        <span className="truncate">Add business</span>
+                      </span>
+                    )}
+                  </span>
+                  <ChevronRight
+                    className={`w-3.5 h-3.5 shrink-0 transition-transform ${
+                      activeTab === 'profile'
+                        ? 'text-emerald-600'
+                        : 'text-slate-400 group-hover:text-slate-600 group-hover:translate-x-0.5'
+                    }`}
+                  />
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
         {/* Navigation Links */}
         {effectiveProfile ? (
-          <nav className="flex-1 p-2 space-y-1 overflow-y-auto">
-            {visibleNavItems.map((item) => {
+          <nav className="flex-1 px-2 py-2 space-y-0.5 overflow-y-auto">
+            {visibleNavItems.map((item, idx) => {
+              const prevSection = idx > 0 ? visibleNavItems[idx - 1].section : item.section;
+              const showDivider = idx > 0 && prevSection !== item.section;
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               const isDisabled = Boolean(item.disabled);
               const showAdminPhotoBadge = item.id === 'admin' && pendingPhotosCount > 0;
+              const showNewPaymentBadge = item.id === 'payments' && newEmailPaymentCount > 0;
+              const showVoteHighlight = item.id === 'matchday' && showUnvotedNotice;
+              const badgeCount = showAdminPhotoBadge
+                ? pendingPhotosCount
+                : showNewPaymentBadge
+                  ? newEmailPaymentCount
+                  : 0;
+              const badgeTitle = showVoteHighlight
+                ? 'Matchday — You have not voted yet. Click to vote!'
+                : showAdminPhotoBadge
+                  ? `Admin — ${pendingPhotosCount} photo${pendingPhotosCount > 1 ? 's' : ''} waiting for review`
+                  : showNewPaymentBadge
+                    ? `Payments — ${newEmailPaymentCount} new payment email${newEmailPaymentCount > 1 ? 's' : ''} received`
+                    : undefined;
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  disabled={isDisabled}
-                  aria-disabled={isDisabled || undefined}
-                  onClick={() => {
-                    if (!isDisabled) handleSelectTab(item.id);
-                  }}
-                  title={
-                    isDisabled
-                      ? `${item.label} (Inactive)`
-                      : showAdminPhotoBadge
-                        ? `Admin — ${pendingPhotosCount} photo${pendingPhotosCount > 1 ? 's' : ''} waiting for review`
-                        : item.tier === 'manager'
-                          ? `${item.label} (Manager)`
-                          : item.tier === 'admin'
-                            ? `${item.label} (Admin)`
-                            : item.label
-                  }
-                  aria-label={item.label}
-                  className={`w-full flex items-center rounded-lg text-sm transition-colors relative ${
-                    sidebarCollapsed ? 'justify-center p-2.5' : 'justify-between gap-2 px-3 py-2'
-                  } ${getNavButtonClasses(item.tier, isActive, isDisabled)}`}
-                >
-                  <span className={`flex items-center min-w-0 ${sidebarCollapsed ? '' : 'gap-2.5'}`}>
-                    <span className="relative inline-flex items-center justify-center">
-                      <Icon
-                        className={`w-[18px] h-[18px] shrink-0 ${getNavIconClasses(
-                          item.tier,
-                          isActive,
-                          isDisabled
-                        )}`}
-                      />
-                      {showAdminPhotoBadge && (
-                        <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-white animate-pulse" />
-                      )}
-                    </span>
-                    {!sidebarCollapsed && <span className="truncate">{item.label}</span>}
-                  </span>
-                  {!sidebarCollapsed && (
-                    <span className="flex items-center gap-1.5 shrink-0">
-                      {showAdminPhotoBadge && (
-                        <span
-                          title={`${pendingPhotosCount} photo${pendingPhotosCount > 1 ? 's' : ''} waiting for review`}
-                          className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-500 text-white font-mono-tabular animate-pulse leading-none"
-                        >
-                          {pendingPhotosCount}
-                        </span>
-                      )}
-                      {item.tier === 'manager' && (
-                        <span
-                          className={`text-[9px] font-mono-tabular font-bold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
-                            isActive
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-100 text-slate-500'
+                <React.Fragment key={item.id}>
+                  {showDivider && <div className="my-1.5 mx-1 border-t border-slate-100" />}
+                  <button
+                    type="button"
+                    disabled={isDisabled}
+                    aria-disabled={isDisabled || undefined}
+                    onClick={() => {
+                      if (!isDisabled) handleSelectTab(item.id);
+                    }}
+                    title={
+                      item.comingSoon
+                        ? `${item.label} (Coming Soon)`
+                        : isDisabled
+                          ? `${item.label} (Inactive)`
+                          : badgeTitle
+                            ? badgeTitle
+                            : item.tier === 'manager'
+                              ? `${item.label} (Manager)`
+                              : item.tier === 'admin'
+                                ? `${item.label} (Admin)`
+                                : item.label
+                    }
+                    aria-label={
+                      showVoteHighlight
+                        ? 'Matchday — Vote now'
+                        : item.comingSoon
+                          ? `${item.label} (Coming Soon)`
+                          : item.label
+                    }
+                    className={`group w-full flex items-center rounded-lg text-[13px] transition-all relative ${
+                      sidebarCollapsed ? 'justify-center p-2' : 'justify-between gap-2 px-2.5 py-1.5'
+                    } ${
+                      showVoteHighlight
+                        ? 'bg-amber-50 text-amber-900 font-semibold border border-amber-300 shadow-2xs hover:bg-emerald-600 hover:text-white hover:border-emerald-600'
+                        : getNavButtonClasses(item.tier, isActive, isDisabled)
+                    }`}
+                  >
+                    <span className={`flex items-center min-w-0 ${sidebarCollapsed ? '' : 'gap-2.5'}`}>
+                      <span className="relative inline-flex items-center justify-center">
+                        <Icon
+                          className={`w-[17px] h-[17px] shrink-0 transition-colors ${
+                            showVoteHighlight
+                              ? 'text-amber-600 group-hover:text-white'
+                              : getNavIconClasses(item.tier, isActive, isDisabled)
                           }`}
-                        >
-                          MGR
-                        </span>
-                      )}
-                      {item.tier === 'admin' && (
-                        <span
-                          className={`text-[9px] font-mono-tabular font-bold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
-                            isActive
-                              ? 'bg-emerald-100 text-emerald-800'
-                              : 'bg-slate-100 text-slate-600'
-                          }`}
-                        >
-                          ADM
-                        </span>
-                      )}
+                        />
+                        {(badgeCount > 0 || showVoteHighlight) && (
+                          <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-500 ring-2 ring-white animate-pulse group-hover:bg-white group-hover:ring-emerald-600" />
+                        )}
+                      </span>
+                      {!sidebarCollapsed &&
+                        (showVoteHighlight ? (
+                          <span className="truncate">
+                            <span className="group-hover:hidden">{item.label}</span>
+                            <span className="hidden group-hover:inline">Vote Now →</span>
+                          </span>
+                        ) : (
+                          <span className="truncate">{item.label}</span>
+                        ))}
                     </span>
-                  )}
-                </button>
+                    {!sidebarCollapsed && (
+                      <span className="flex items-center gap-1.5 shrink-0">
+                        {item.comingSoon && (
+                          <span className="text-[9px] font-mono-tabular font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200/80 shrink-0">
+                            Coming Soon
+                          </span>
+                        )}
+                        {showVoteHighlight && (
+                          <span
+                            title={badgeTitle}
+                            className="px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide rounded-full bg-amber-500 text-white group-hover:bg-white/20 group-hover:text-white animate-pulse leading-none"
+                          >
+                            Vote
+                          </span>
+                        )}
+                        {badgeCount > 0 && (
+                          <span
+                            title={badgeTitle}
+                            className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-amber-500 text-white font-mono-tabular animate-pulse leading-none"
+                          >
+                            {badgeCount}
+                          </span>
+                        )}
+                        {item.tier === 'manager' && (
+                          <span
+                            className={`text-[9px] font-mono-tabular font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
+                              isActive
+                                ? 'bg-emerald-100/80 text-emerald-800'
+                                : 'bg-slate-100/80 text-slate-400'
+                            }`}
+                          >
+                            MGR
+                          </span>
+                        )}
+                        {item.tier === 'admin' && (
+                          <span
+                            className={`text-[9px] font-mono-tabular font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded shrink-0 ${
+                              isActive
+                                ? 'bg-emerald-100/80 text-emerald-800'
+                                : 'bg-slate-100/80 text-slate-400'
+                            }`}
+                          >
+                            ADM
+                          </span>
+                        )}
+                      </span>
+                    )}
+                  </button>
+                </React.Fragment>
               );
             })}
           </nav>
@@ -1164,8 +1449,8 @@ export default function App() {
           <div className="flex-1" />
         )}
 
-        {/* Sidebar Footer: Install App + Expand toggle (when collapsed) + User Profile Trigger + Sign Out icon */}
-        <div className="p-2 border-t border-slate-200 space-y-1.5 shrink-0">
+        {/* Sidebar Footer: Install App + Expand toggle (when collapsed) + Sign Out */}
+        <div className="p-2 border-t border-slate-100 space-y-1 shrink-0">
           <div className={sidebarCollapsed ? 'flex justify-center' : ''}>
             <PWAInstallButton compact={sidebarCollapsed} fullWidth={!sidebarCollapsed} />
           </div>
@@ -1181,74 +1466,18 @@ export default function App() {
             </button>
           )}
 
-          <div
-            className={`flex items-center ${
-              sidebarCollapsed ? 'flex-col gap-1.5 py-1' : 'justify-between gap-2 px-1.5 py-1'
+          <button
+            type="button"
+            onClick={handleSignOut}
+            aria-label="Sign Out"
+            title="Sign Out"
+            className={`w-full flex items-center justify-center rounded-lg text-xs font-medium text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors ${
+              sidebarCollapsed ? 'p-2' : 'gap-2 px-2.5 py-1.5'
             }`}
           >
-            {effectiveProfile && (
-              <button
-                type="button"
-                onClick={() => handleSelectTab('profile')}
-                title={`${effectiveProfile.firstName} ${effectiveProfile.lastName} — ${
-                  myBusinesses.length > 0
-                    ? myBusinesses.length === 1
-                      ? myBusinesses[0].businessName
-                      : `${myBusinesses.length} businesses set`
-                    : 'Business info not set'
-                }`}
-                className={`flex items-center gap-2.5 min-w-0 text-left rounded-lg transition-colors ${
-                  activeTab === 'profile'
-                    ? 'bg-emerald-50 ring-1 ring-emerald-200'
-                    : 'hover:bg-slate-50'
-                } ${sidebarCollapsed ? 'p-1' : 'flex-1 py-1 px-1.5'}`}
-              >
-                {effectiveProfile.approvedPhotoUrl ? (
-                  <img
-                    src={effectiveProfile.approvedPhotoUrl}
-                    alt={effectiveProfile.firstName}
-                    className="w-7 h-7 rounded-full object-cover border border-slate-200 shrink-0"
-                  />
-                ) : (
-                  <span className="w-7 h-7 rounded-full bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold flex items-center justify-center shrink-0">
-                    {userInitials}
-                  </span>
-                )}
-                {!sidebarCollapsed && (
-                  <span className="min-w-0 flex-1 flex flex-col">
-                    <span className="text-xs font-semibold text-slate-800 truncate leading-tight">
-                      {effectiveProfile.firstName} {effectiveProfile.lastName}
-                    </span>
-                    {myBusinesses.length > 0 ? (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-medium text-emerald-700 leading-tight mt-0.5 truncate">
-                        <Briefcase className="w-2.5 h-2.5 shrink-0" />
-                        <span className="truncate">
-                          {myBusinesses.length === 1
-                            ? myBusinesses[0].businessName
-                            : `${myBusinesses.length} businesses`}
-                        </span>
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 text-[10px] font-medium text-amber-700 leading-tight mt-0.5 truncate">
-                        <AlertTriangle className="w-2.5 h-2.5 shrink-0 text-amber-600" />
-                        <span className="truncate">Business not set</span>
-                      </span>
-                    )}
-                  </span>
-                )}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={handleSignOut}
-              aria-label="Sign Out"
-              title="Sign Out"
-              className="p-2 rounded-lg text-slate-500 hover:text-rose-700 hover:bg-rose-50 transition-colors shrink-0"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          </div>
+            <LogOut className="w-4 h-4 shrink-0" />
+            {!sidebarCollapsed && <span>Sign Out</span>}
+          </button>
         </div>
       </aside>
 
@@ -1397,7 +1626,8 @@ export default function App() {
                 ratings={ratings}
                 completedMatches={completedMatches}
                 skillArrowThresholds={settings.skillArrowThresholds}
-                canEdit={isManagerOrAdmin}
+                canEdit={isTechnicalCommittee}
+                technicalCommitteeCount={technicalCommitteeCount}
               />
             )}
 
@@ -1406,14 +1636,6 @@ export default function App() {
                 players={players}
                 currentUserId={user.uid}
                 onManageMyBusiness={() => handleSelectTab('profile')}
-              />
-            )}
-
-            {activeTab === 'education' && (
-              <EducationView
-                user={user}
-                profile={effectiveProfile}
-                posts={educationPosts}
               />
             )}
 
@@ -1435,6 +1657,9 @@ export default function App() {
                 activeMatch={activeMatch}
                 votes={activeMatchVotes}
                 maxPlayers={settings.maxPlayers ?? DEFAULT_MAX_PLAYERS}
+                clubMonthlyFee={settings.monthlyFee ?? DEFAULT_MONTHLY_FEE}
+                initialEmailReceipts={cachedEmailReceipts}
+                onEmailReceiptsSynced={setCachedEmailReceipts}
               />
             )}
 

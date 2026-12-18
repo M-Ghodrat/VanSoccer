@@ -51,6 +51,29 @@
       },
       "required": ["uid", "grantedBy", "createdAt"]
     },
+    "TechnicalCommitteeRecord": {
+      "title": "TechnicalCommitteeRecord",
+      "description": "Trusted Technical Committee grant record keyed by user UID allowing standalone skill card evaluations without requiring manager or admin access.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
     "PlayerProfile": {
       "title": "PlayerProfile",
       "description": "Club-visible non-PII player profile including name, age, preferred positions, approved avatar, and appearance stats.",
@@ -105,6 +128,14 @@
         "role": {
           "type": "string",
           "enum": ["player", "manager", "admin"]
+        },
+        "isTechnicalCommittee": {
+          "type": "boolean",
+          "description": "Admin-managed flag indicating membership in the Technical Committee (admins and managers are automatically included)."
+        },
+        "selfSkills": {
+          "type": "object",
+          "description": "Immutable initial self-assessed 6 skills (attack, technique, stamina, defense, speed, physics) plus rounded average overall submitted once during new player registration."
         },
         "appearances": {
           "type": "number"
@@ -232,7 +263,7 @@
     },
     "PlayerManagerRating": {
       "title": "PlayerManagerRating",
-      "description": "Individual manager evaluation of a player's skill, stamina, and assessed positions.",
+      "description": "Individual Technical Committee member evaluation of a player's 6 skills, overall average, and assessed positions.",
       "type": "object",
       "properties": {
         "playerId": {
@@ -330,6 +361,17 @@
           "maxLength": 5,
           "pattern": "^[0-9]{2}:[0-9]{2}$"
         },
+        "pollDeadlineDay": {
+          "type": "number",
+          "description": "Day of week (0=Sun..6=Sat) when the weekly attendance poll locks automatically."
+        },
+        "pollDeadlineTime": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 5,
+          "pattern": "^[0-9]{2}:[0-9]{2}$",
+          "description": "Time of day (HH:MM, default 19:30 / 7:30 PM) when the attendance poll locks automatically."
+        },
         "matchDay": {
           "type": "number"
         },
@@ -350,6 +392,10 @@
         "maxPlayers": {
           "type": "number",
           "description": "Maximum confirmed players per match before additional sign-ups enter the low-chance waiting list."
+        },
+        "monthlyFee": {
+          "type": "number",
+          "description": "Standard monthly membership fee in CAD used to calculate rolling multi-month payment coverage."
         },
         "skillArrowThresholds": {
           "type": "array",
@@ -418,6 +464,10 @@
           "type": "string",
           "minLength": 10,
           "maxLength": 40
+        },
+        "pollReopened": {
+          "type": "boolean",
+          "description": "True when a manager explicitly reopens the poll after its deadline has passed."
         },
         "status": {
           "type": "string",
@@ -860,6 +910,10 @@
       "schema": { "$ref": "#/entities/ManagerRecord" },
       "description": "Manager role grants"
     },
+    "/technical_committee/{uid}": {
+      "schema": { "$ref": "#/entities/TechnicalCommitteeRecord" },
+      "description": "Technical Committee role grants for standalone skill evaluators"
+    },
     "/players/{uid}": {
       "schema": { "$ref": "#/entities/PlayerProfile" },
       "description": "Public club player roster without PII"
@@ -874,7 +928,7 @@
     },
     "/player_ratings/{ratingId}": {
       "schema": { "$ref": "#/entities/PlayerManagerRating" },
-      "description": "Manager skill, stamina, and position evaluations"
+      "description": "Technical Committee skill, stamina, and position evaluations (averaged across placed votes)"
     },
     "/settings/{settingId}": {
       "schema": { "$ref": "#/entities/ClubSettings" },

@@ -1,12 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowDown,
-  ArrowLeftRight,
   ArrowUp,
   ArrowUpDown,
   History,
   Search,
-  Star,
+  Swords,
   Users,
   X,
 } from 'lucide-react';
@@ -28,9 +27,9 @@ interface StatsViewProps {
 type StatsSortField =
   | 'appearances'
   | 'goals'
-  | 'rating'
   | 'wins'
-  | 'mvp'
+  | 'draws'
+  | 'losses'
   | 'late'
   | 'absent'
   | 'name';
@@ -147,14 +146,12 @@ export const StatsView: React.FC<StatsViewProps> = ({
           cmp = `${a.firstName} ${a.lastName}`.localeCompare(`${b.firstName} ${b.lastName}`);
         } else if (sortBy === 'goals') {
           cmp = (sa?.goals ?? 0) - (sb?.goals ?? 0);
-        } else if (sortBy === 'rating') {
-          const ra = sa?.avgRating ?? -1;
-          const rb = sb?.avgRating ?? -1;
-          cmp = ra - rb;
         } else if (sortBy === 'wins') {
           cmp = (sa?.wins ?? 0) - (sb?.wins ?? 0);
-        } else if (sortBy === 'mvp') {
-          cmp = (sa?.mvpCount ?? 0) - (sb?.mvpCount ?? 0);
+        } else if (sortBy === 'draws') {
+          cmp = (sa?.draws ?? 0) - (sb?.draws ?? 0);
+        } else if (sortBy === 'losses') {
+          cmp = (sa?.losses ?? 0) - (sb?.losses ?? 0);
         } else if (sortBy === 'late') {
           cmp = (sa?.lateCount ?? 0) - (sb?.lateCount ?? 0);
         } else if (sortBy === 'absent') {
@@ -245,22 +242,30 @@ export const StatsView: React.FC<StatsViewProps> = ({
         showBall: true,
       },
       {
-        label: 'Avg Rating',
-        leftVal: currentStats.avgRating ?? 0,
-        rightVal: compareStats.avgRating ?? 0,
-        leftDisplay: currentStats.avgRating !== null ? currentStats.avgRating.toFixed(1) : '—',
-        rightDisplay: compareStats.avgRating !== null ? compareStats.avgRating.toFixed(1) : '—',
-        higherIsBetter: true,
-        maxOverride: 10,
-        showBall: false,
-      },
-      {
         label: 'Wins',
         leftVal: currentStats.wins,
         rightVal: compareStats.wins,
         leftDisplay: String(currentStats.wins),
         rightDisplay: String(compareStats.wins),
         higherIsBetter: true,
+        showBall: false,
+      },
+      {
+        label: 'Draws',
+        leftVal: currentStats.draws,
+        rightVal: compareStats.draws,
+        leftDisplay: String(currentStats.draws),
+        rightDisplay: String(compareStats.draws),
+        higherIsBetter: true,
+        showBall: false,
+      },
+      {
+        label: 'Losses',
+        leftVal: currentStats.losses,
+        rightVal: compareStats.losses,
+        leftDisplay: String(currentStats.losses),
+        rightDisplay: String(compareStats.losses),
+        higherIsBetter: false,
         showBall: false,
       },
       {
@@ -271,15 +276,6 @@ export const StatsView: React.FC<StatsViewProps> = ({
         rightDisplay: compareTotalGames > 0 ? `${compareWinPct}%` : '—',
         higherIsBetter: true,
         maxOverride: 100,
-        showBall: false,
-      },
-      {
-        label: 'MVP',
-        leftVal: currentStats.mvpCount,
-        rightVal: compareStats.mvpCount,
-        leftDisplay: String(currentStats.mvpCount),
-        rightDisplay: String(compareStats.mvpCount),
-        higherIsBetter: true,
         showBall: false,
       },
       {
@@ -351,8 +347,8 @@ export const StatsView: React.FC<StatsViewProps> = ({
                 : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <ArrowLeftRight className="w-3.5 h-3.5" />
-            Compare
+            <Swords className="w-3.5 h-3.5" />
+            Head to Head
           </button>
         </div>
       </div>
@@ -408,40 +404,46 @@ export const StatsView: React.FC<StatsViewProps> = ({
                       {currentStats.goals > 0 && <SoccerBallIcon className="w-4 h-4" />}
                     </div>
                   </div>
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
-                    <div className="text-[11px] font-medium text-slate-500">Avg Rating</div>
-                    <div className="mt-1 font-mono-tabular text-2xl font-bold text-slate-900 leading-none">
-                      {currentStats.avgRating !== null ? currentStats.avgRating.toFixed(1) : '—'}
-                    </div>
-                  </div>
-                  <div className="p-3 rounded-xl bg-slate-50 border border-slate-100">
-                    <div className="text-[11px] font-medium text-slate-500">W-D-L</div>
-                    <div className="mt-1 font-mono-tabular text-lg font-bold text-slate-900 leading-tight">
-                      {currentStats.wins}-{currentStats.draws}-{currentStats.losses}
-                    </div>
-                    {myTotalGames > 0 && (
-                      <div className="text-[10px] font-mono-tabular text-slate-500 mt-0.5">
-                        {myWinPct}% win
-                      </div>
-                    )}
-                  </div>
                 </div>
 
-                {/* Secondary Row: MVP / Late / Absent */}
-                <div className="grid grid-cols-3 gap-2 pt-1 border-t border-slate-100 text-center">
-                  <div className="py-1.5">
-                    <div className="text-[10px] font-medium text-slate-400 uppercase tracking-wider">
-                      MVP
+                {/* Expanded W / D / L in 3 Columns */}
+                <div className="space-y-1.5">
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-100 text-center">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-700">
+                        Wins
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-emerald-800 leading-none">
+                        {currentStats.wins}
+                      </div>
                     </div>
-                    <div
-                      className={`font-mono-tabular text-sm font-bold mt-0.5 ${
-                        currentStats.mvpCount > 0 ? 'text-amber-700' : 'text-slate-400'
-                      }`}
-                    >
-                      {currentStats.mvpCount}
+                    <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 text-center">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                        Draws
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-slate-700 leading-none">
+                        {currentStats.draws}
+                      </div>
+                    </div>
+                    <div className="p-2.5 rounded-xl bg-rose-50/60 border border-rose-100 text-center">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-rose-600">
+                        Losses
+                      </div>
+                      <div className="mt-1 font-mono-tabular text-xl font-bold text-rose-700 leading-none">
+                        {currentStats.losses}
+                      </div>
                     </div>
                   </div>
-                  <div className="py-1.5 border-x border-slate-100">
+                  {myTotalGames > 0 && (
+                    <div className="text-center text-[10px] font-mono-tabular text-slate-500">
+                      {myWinPct}% win rate ({myTotalGames} {myTotalGames === 1 ? 'game' : 'games'})
+                    </div>
+                  )}
+                </div>
+
+                {/* Secondary Row: Late / Absent */}
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-100 text-center">
+                  <div className="py-1.5 border-r border-slate-100">
                     <div className="text-[10px] font-medium text-slate-400 uppercase tracking-wider">
                       Late
                     </div>
@@ -486,7 +488,7 @@ export const StatsView: React.FC<StatsViewProps> = ({
                               setRightMode('compare');
                             }
                           }}
-                          title="Click to compare stats"
+                          title="View Head to Head stats"
                           className="w-full px-2.5 py-1.5 rounded-lg hover:bg-slate-50 transition-colors flex items-center justify-between gap-2 text-xs text-left disabled:cursor-default"
                         >
                           <span className="font-medium text-slate-800 truncate">{tm.name}</span>
@@ -563,17 +565,6 @@ export const StatsView: React.FC<StatsViewProps> = ({
                                     : dateStr}
                                 </span>
                                 <span className="inline-flex items-center gap-1.5">
-                                  {log.matchRating !== null && (
-                                    <span className="font-semibold text-slate-800">
-                                      {log.matchRating}/10
-                                    </span>
-                                  )}
-                                  {log.isMvp && (
-                                    <span className="inline-flex items-center gap-0.5 text-amber-700 font-semibold">
-                                      <Star className="w-2.5 h-2.5 fill-amber-500 text-amber-500" />
-                                      MVP
-                                    </span>
-                                  )}
                                   <span
                                     className={
                                       log.status === 'absent'
@@ -625,9 +616,9 @@ export const StatsView: React.FC<StatsViewProps> = ({
                   >
                     <option value="appearances">Apps</option>
                     <option value="goals">Goals</option>
-                    <option value="rating">Rating</option>
                     <option value="wins">Wins</option>
-                    <option value="mvp">MVP</option>
+                    <option value="draws">Draws</option>
+                    <option value="losses">Losses</option>
                     <option value="late">Late</option>
                     <option value="absent">Absent</option>
                     <option value="name">Name</option>
@@ -734,31 +725,31 @@ export const StatsView: React.FC<StatsViewProps> = ({
                       <th className="py-2.5 px-2 font-semibold text-right">
                         <button
                           type="button"
-                          onClick={() => handleSortColumn('rating')}
-                          className="inline-flex items-center gap-1 hover:text-slate-900 ml-auto"
-                        >
-                          <span>Rating</span>
-                          {renderSortIcon('rating')}
-                        </button>
-                      </th>
-                      <th className="py-2.5 px-2 font-semibold text-right">
-                        <button
-                          type="button"
                           onClick={() => handleSortColumn('wins')}
                           className="inline-flex items-center gap-1 hover:text-slate-900 ml-auto"
                         >
-                          <span>W-D-L</span>
+                          <span>W</span>
                           {renderSortIcon('wins')}
                         </button>
                       </th>
                       <th className="py-2.5 px-2 font-semibold text-right">
                         <button
                           type="button"
-                          onClick={() => handleSortColumn('mvp')}
+                          onClick={() => handleSortColumn('draws')}
                           className="inline-flex items-center gap-1 hover:text-slate-900 ml-auto"
                         >
-                          <span>MVP</span>
-                          {renderSortIcon('mvp')}
+                          <span>D</span>
+                          {renderSortIcon('draws')}
+                        </button>
+                      </th>
+                      <th className="py-2.5 px-2 font-semibold text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleSortColumn('losses')}
+                          className="inline-flex items-center gap-1 hover:text-slate-900 ml-auto"
+                        >
+                          <span>L</span>
+                          {renderSortIcon('losses')}
                         </button>
                       </th>
                       <th className="py-2.5 px-2 font-semibold text-right">
@@ -781,7 +772,7 @@ export const StatsView: React.FC<StatsViewProps> = ({
                           {renderSortIcon('absent')}
                         </button>
                       </th>
-                      <th className="py-2.5 pl-1 pr-3 w-9" aria-label="Compare" />
+                      <th className="py-2.5 pl-1 pr-3 w-9" aria-label="Head to Head" />
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -796,11 +787,9 @@ export const StatsView: React.FC<StatsViewProps> = ({
                         const st = careerStats[p.uid];
                         const apps = Math.max(st?.appearances ?? 0, p.appearances ?? 0);
                         const goals = st?.goals ?? 0;
-                        const avgRating = st?.avgRating;
                         const wins = st?.wins ?? 0;
                         const draws = st?.draws ?? 0;
                         const losses = st?.losses ?? 0;
-                        const mvp = st?.mvpCount ?? 0;
                         const late = st?.lateCount ?? 0;
                         const absent = st?.absentCount ?? 0;
                         const isMe = p.uid === currentUserId;
@@ -862,20 +851,26 @@ export const StatsView: React.FC<StatsViewProps> = ({
                                 {goals > 0 && <SoccerBallIcon className="w-3.5 h-3.5" />}
                               </span>
                             </td>
-                            <td className="py-2.5 px-2 text-right font-mono-tabular font-semibold text-slate-800">
-                              {avgRating !== null && avgRating !== undefined
-                                ? avgRating.toFixed(1)
-                                : '—'}
-                            </td>
-                            <td className="py-2.5 px-2 text-right font-mono-tabular text-slate-700 whitespace-nowrap">
-                              {wins}-{draws}-{losses}
+                            <td
+                              className={`py-2.5 px-2 text-right font-mono-tabular font-semibold ${
+                                wins > 0 ? 'text-emerald-700' : 'text-slate-400'
+                              }`}
+                            >
+                              {wins}
                             </td>
                             <td
                               className={`py-2.5 px-2 text-right font-mono-tabular font-semibold ${
-                                mvp > 0 ? 'text-amber-700' : 'text-slate-300'
+                                draws > 0 ? 'text-slate-700' : 'text-slate-400'
                               }`}
                             >
-                              {mvp}
+                              {draws}
+                            </td>
+                            <td
+                              className={`py-2.5 px-2 text-right font-mono-tabular font-semibold ${
+                                losses > 0 ? 'text-rose-700' : 'text-slate-400'
+                              }`}
+                            >
+                              {losses}
                             </td>
                             <td
                               className={`py-2.5 px-2 text-right font-mono-tabular font-semibold ${
@@ -900,11 +895,11 @@ export const StatsView: React.FC<StatsViewProps> = ({
                                     setCompareUid(p.uid);
                                     setRightMode('compare');
                                   }}
-                                  title={`Compare with ${p.firstName}`}
-                                  aria-label={`Compare with ${p.firstName} ${p.lastName}`}
+                                  title={`Head to Head with ${p.firstName}`}
+                                  aria-label={`Head to Head with ${p.firstName} ${p.lastName}`}
                                   className="p-1.5 rounded-md text-slate-400 hover:text-emerald-700 hover:bg-emerald-50 transition-colors"
                                 >
-                                  <ArrowLeftRight className="w-3.5 h-3.5" />
+                                  <Swords className="w-3.5 h-3.5" />
                                 </button>
                               )}
                             </td>
@@ -922,13 +917,13 @@ export const StatsView: React.FC<StatsViewProps> = ({
               {/* Opponent Selector Header */}
               <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
-                  <ArrowLeftRight className="w-4 h-4 text-emerald-700" />
-                  <span className="text-xs font-semibold text-slate-900">Head-to-Head</span>
+                  <Swords className="w-4 h-4 text-emerald-700" />
+                  <span className="text-xs font-semibold text-slate-900">Head to Head</span>
                 </div>
 
                 <div className="flex items-center gap-2">
                   <label htmlFor="compare-player-select" className="text-xs text-slate-500">
-                    Compare with
+                    Versus
                   </label>
                   <select
                     id="compare-player-select"

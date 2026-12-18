@@ -1,6 +1,7 @@
 import {
   AggregatedPlayerRating,
   ClubSettings,
+  computeOverallFromSkills,
   DEFAULT_SKILL_ARROW_THRESHOLDS,
   DropInMatch,
   FinalizedPlayerTeamEntry,
@@ -15,17 +16,22 @@ import {
 export const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export const DEFAULT_MAX_PLAYERS = 22;
+export const DEFAULT_MONTHLY_FEE = 25;
+export const DEFAULT_POLL_DEADLINE_TIME = '19:30'; // 7:30 PM
 
 export const DEFAULT_CLUB_SETTINGS: Omit<ClubSettings, 'updatedBy' | 'updatedAt'> = {
   pollOpenDay: 1, // Monday
   pollOpenTime: '12:00',
-  pollLockDay: 2, // Tuesday
-  pollLockTime: '18:00',
+  pollLockDay: 3, // Wednesday
+  pollLockTime: DEFAULT_POLL_DEADLINE_TIME,
+  pollDeadlineDay: 3, // Wednesday
+  pollDeadlineTime: DEFAULT_POLL_DEADLINE_TIME,
   matchDay: 3, // Wednesday
   matchTime: '21:00', // 9:00 PM - 10:15 PM
   matchLocation: 'Ambleside Artificial Field, West Vancouver',
   defaultTeamColors: ['Red', 'Blue', 'Black', 'Yellow'],
   maxPlayers: DEFAULT_MAX_PLAYERS,
+  monthlyFee: DEFAULT_MONTHLY_FEE,
   skillArrowThresholds: [...DEFAULT_SKILL_ARROW_THRESHOLDS],
 };
 
@@ -91,20 +97,91 @@ export function getMonthKey(dateInput: Date | string = new Date()): string {
   return `${parts.find((part) => part.type === 'year')?.value}-${parts.find((part) => part.type === 'month')?.value}`;
 }
 
+export function getEffectivePollDeadlineConfig(
+  settings?: Partial<
+    Pick<
+      ClubSettings,
+      'pollDeadlineDay' | 'pollDeadlineTime' | 'pollLockDay' | 'pollLockTime' | 'matchDay'
+    >
+  > | null
+): { day: number; time: string } {
+  const day =
+    typeof settings?.pollDeadlineDay === 'number' &&
+    settings.pollDeadlineDay >= 0 &&
+    settings.pollDeadlineDay <= 6
+      ? settings.pollDeadlineDay
+      : typeof settings?.matchDay === 'number' &&
+          settings.matchDay >= 0 &&
+          settings.matchDay <= 6
+        ? settings.matchDay
+        : 3;
+  const time =
+    typeof settings?.pollDeadlineTime === 'string' &&
+    /^\d{2}:\d{2}$/.test(settings.pollDeadlineTime)
+      ? settings.pollDeadlineTime
+      : DEFAULT_POLL_DEADLINE_TIME;
+  return { day, time };
+}
+
+export function computePollDeadlineIso(
+  kickoffDate: Date,
+  pollDeadlineDay: number,
+  pollDeadlineTime: string
+): string {
+  const [hh, mm] = (pollDeadlineTime || DEFAULT_POLL_DEADLINE_TIME).split(':').map(Number);
+  const daysBefore = (kickoffDate.getDay() - pollDeadlineDay + 7) % 7;
+  const deadline = new Date(kickoffDate);
+  deadline.setDate(kickoffDate.getDate() - daysBefore);
+  deadline.setHours(Number.isFinite(hh) ? hh : 19, Number.isFinite(mm) ? mm : 30, 0, 0);
+  if (deadline.getTime() >= kickoffDate.getTime()) {
+    deadline.setDate(deadline.getDate() - 7);
+  }
+  return deadline.toISOString();
+}
+
 export function getAttendanceWindow(
-  match: Pick<DropInMatch, 'status' | 'kickoffIso' | 'pollOpensAtIso' | 'pollLocksAtIso'>,
+  match: Pick<
+    DropInMatch,
+    'status' | 'kickoffIso' | 'pollOpensAtIso' | 'pollLocksAtIso' | 'pollReopened'
+  >,
   now: number
 ) {
   const kickoff = Date.parse(match.kickoffIso);
-  const canWithdraw = match.status !== 'completed' && now < kickoff;
+  const lockTime = Date.parse(match.pollLocksAtIso);
+  const openTime = Date.parse(match.pollOpensAtIso);
+  const isPastDeadline = !Number.isNaN(lockTime) && now >= lockTime;
+  const isReopened = Boolean(match.pollReopened) && match.status === 'open';
+  const isLocked =
+    match.status === 'locked' ||
+    (match.status === 'open' && isPastDeadline && !isReopened);
+  const isBeforeKickoff = match.status !== 'completed' && now < kickoff;
+  const canWithdraw = isBeforeKickoff && !isLocked;
+  const canJoin =
+    canWithdraw &&
+    match.status === 'open' &&
+    (isReopened || ((Number.isNaN(openTime) || openTime <= now) && !isPastDeadline));
   return {
     canWithdraw,
-    canJoin: canWithdraw && match.status === 'open'
-      && Date.parse(match.pollOpensAtIso) <= now && now < Date.parse(match.pollLocksAtIso),
+    canJoin,
+    isLocked,
+    isPastDeadline,
+    isReopened,
   };
 }
 
-export function computeWeeklyScheduleDates(settings: Pick<ClubSettings, 'pollOpenDay' | 'pollOpenTime' | 'pollLockDay' | 'pollLockTime' | 'matchDay' | 'matchTime'>) {
+export function computeWeeklyScheduleDates(
+  settings: Pick<
+    ClubSettings,
+    | 'pollOpenDay'
+    | 'pollOpenTime'
+    | 'pollLockDay'
+    | 'pollLockTime'
+    | 'pollDeadlineDay'
+    | 'pollDeadlineTime'
+    | 'matchDay'
+    | 'matchTime'
+  >
+) {
   const now = new Date();
   const currentDay = now.getDay();
   // Anchor week to Monday (day 1)
@@ -122,36 +199,38 @@ export function computeWeeklyScheduleDates(settings: Pick<ClubSettings, 'pollOpe
     return d;
   }
 
+  const deadlineCfg = getEffectivePollDeadlineConfig(settings);
   const opensAt = dateForDayAndTime(settings.pollOpenDay, settings.pollOpenTime);
-  let locksAt = dateForDayAndTime(settings.pollLockDay, settings.pollLockTime);
-  if (locksAt <= opensAt) {
-    locksAt.setDate(locksAt.getDate() + 7);
-  }
   let kickoff = dateForDayAndTime(settings.matchDay, settings.matchTime);
-  if (kickoff <= locksAt) {
+  if (kickoff <= opensAt) {
     kickoff.setDate(kickoff.getDate() + 7);
   }
 
   while (kickoff <= now) {
     opensAt.setDate(opensAt.getDate() + 7);
-    locksAt.setDate(locksAt.getDate() + 7);
     kickoff.setDate(kickoff.getDate() + 7);
   }
+
+  const locksAtIso = computePollDeadlineIso(kickoff, deadlineCfg.day, deadlineCfg.time);
 
   return {
     weekKey: getIsoWeekKey(kickoff),
     opensAtIso: opensAt.toISOString(),
-    locksAtIso: locksAt.toISOString(),
+    locksAtIso,
     kickoffIso: kickoff.toISOString(),
   };
 }
 
-export function formatScheduleLabel(day: number, time: string): string {
-  const [hhStr, mmStr] = time.split(':');
+export function formatTime12h(time: string): string {
+  const [hhStr, mmStr] = (time || DEFAULT_POLL_DEADLINE_TIME).split(':');
   const hh = Number(hhStr);
   const suffix = hh >= 12 ? 'PM' : 'AM';
   const hour12 = hh % 12 === 0 ? 12 : hh % 12;
-  return `${DAY_NAMES[day] || 'Monday'} ${hour12}:${mmStr} ${suffix}`;
+  return `${hour12}:${mmStr || '00'} ${suffix}`;
+}
+
+export function formatScheduleLabel(day: number, time: string): string {
+  return `${DAY_NAMES[day] || 'Monday'} ${formatTime12h(time)}`;
 }
 
 export function formatShortDateTime(iso: string): string {
@@ -172,6 +251,39 @@ export function aggregatePlayerRatings(
 ): AggregatedPlayerRating {
   const playerRatings = ratings.filter((r) => r.playerId === player.uid);
   if (playerRatings.length === 0) {
+    if (player.selfSkills) {
+      const clamp = (v: number) =>
+        Math.max(0, Math.min(100, Math.round(Number.isFinite(v) ? v : 60)));
+      const avgAttack = clamp(player.selfSkills.attack);
+      const avgTechnique = clamp(player.selfSkills.technique);
+      const avgStamina = clamp(player.selfSkills.stamina);
+      const avgDefense = clamp(player.selfSkills.defense);
+      const avgSpeed = clamp(player.selfSkills.speed);
+      const avgPhysics = clamp(player.selfSkills.physics);
+      const avgOverall = computeOverallFromSkills({
+        attack: avgAttack,
+        technique: avgTechnique,
+        stamina: avgStamina,
+        defense: avgDefense,
+        speed: avgSpeed,
+        physics: avgPhysics,
+      });
+      return {
+        playerId: player.uid,
+        avgOverall,
+        avgSkill: avgOverall,
+        avgAttack,
+        avgTechnique,
+        avgStamina,
+        avgDefense,
+        avgSpeed,
+        avgPhysics,
+        ratingCount: 0,
+        source: 'self',
+        consensusPositions: player.favoritePositions,
+      };
+    }
+
     return {
       playerId: player.uid,
       avgOverall: 60,
@@ -183,14 +295,12 @@ export function aggregatePlayerRatings(
       avgSpeed: 60,
       avgPhysics: 60,
       ratingCount: 0,
+      source: 'default',
       consensusPositions: player.favoritePositions,
     };
   }
 
   const n = playerRatings.length;
-  const avgOverall = Math.round(
-    playerRatings.reduce((acc, r) => acc + (typeof r.overall === 'number' ? r.overall : r.skill), 0) / n
-  );
   const avgAttack = Math.round(
     playerRatings.reduce((acc, r) => acc + (typeof r.attack === 'number' ? r.attack : r.skill), 0) / n
   );
@@ -209,6 +319,14 @@ export function aggregatePlayerRatings(
   const avgPhysics = Math.round(
     playerRatings.reduce((acc, r) => acc + (typeof r.physics === 'number' ? r.physics : r.skill), 0) / n
   );
+  const avgOverall = computeOverallFromSkills({
+    attack: avgAttack,
+    technique: avgTechnique,
+    stamina: avgStamina,
+    defense: avgDefense,
+    speed: avgSpeed,
+    physics: avgPhysics,
+  });
 
   const posScores: Record<string, number> = {};
   for (const r of playerRatings) {
@@ -233,6 +351,7 @@ export function aggregatePlayerRatings(
     avgSpeed,
     avgPhysics,
     ratingCount: n,
+    source: 'committee',
     consensusPositions: consensusPositions.length > 0 ? consensusPositions : player.favoritePositions,
   };
 }

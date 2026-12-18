@@ -3,12 +3,13 @@ import {
   createUserWithEmailAndPassword,
   deleteUser,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signOut,
   User,
 } from 'firebase/auth';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
-import { AlertCircle, ArrowRight, Check, CheckCircle2, Mail, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { AlertCircle, ArrowLeft, ArrowRight, CheckCircle2, KeyRound, Mail, RefreshCw, Trash2 } from 'lucide-react';
 import { auth } from '../firebase';
 import { ClubBrandMark } from './ClubBrandMark';
 import { standardGoogleSignIn } from '../utils/gmailAuth';
@@ -27,8 +28,9 @@ interface AuthGateProps {
 }
 
 export const AuthGate: React.FC<AuthGateProps> = ({ unverifiedUser, onUserVerified }) => {
-  const [mode, setMode] = useState<'signin' | 'signup'>('signin');
+  const [mode, setMode] = useState<'signin' | 'signup' | 'reset'>('signin');
   const [loginIdentifier, setLoginIdentifier] = useState('');
+  const [resetIdentifier, setResetIdentifier] = useState('');
   const [email, setEmail] = useState('');
   const [signupUsername, setSignupUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -171,6 +173,54 @@ export const AuthGate: React.FC<AuthGateProps> = ({ unverifiedUser, onUserVerifi
         setError('Password must meet the strong password criteria (8+ characters, upper, lower, number, special).');
       } else {
         setError(err instanceof Error ? err.message : 'Authentication failed.');
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+
+    const rawId = resetIdentifier.trim();
+    if (!rawId) {
+      setError('Please enter your email address or personal username.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      let targetEmail = rawId;
+      if (!rawId.includes('@')) {
+        const foundEmail = await lookupEmailByUsername(rawId);
+        if (!foundEmail) {
+          setNotice(
+            'If an account matches that email or username, a password reset link has been sent. Please check your inbox and spam/junk folder, or try entering your email address directly.'
+          );
+          setLoading(false);
+          return;
+        }
+        targetEmail = foundEmail;
+      }
+
+      await sendPasswordResetEmail(auth, targetEmail);
+      setNotice(
+        'If an account matches that email or username, a password reset link has been sent. Please check your inbox and spam/junk folder.'
+      );
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/invalid-email') {
+        setError('Please enter a valid email address.');
+      } else if (code === 'auth/too-many-requests') {
+        setError('Too many reset attempts. Please wait a few minutes before trying again.');
+      } else if (code === 'auth/user-not-found') {
+        setNotice(
+          'If an account matches that email or username, a password reset link has been sent. Please check your inbox and spam/junk folder.'
+        );
+      } else {
+        setError(err instanceof Error ? err.message : 'Could not send password reset email.');
       }
     } finally {
       setLoading(false);
@@ -437,45 +487,58 @@ export const AuthGate: React.FC<AuthGateProps> = ({ unverifiedUser, onUserVerifi
                 className="space-y-6"
               >
                 <div>
+                  {mode === 'reset' && (
+                    <div className="w-11 h-11 rounded-lg bg-emerald-50 border border-emerald-200 flex items-center justify-center text-emerald-700 mb-4">
+                      <KeyRound className="w-5 h-5" />
+                    </div>
+                  )}
                   <h2 className="font-display text-3xl font-bold tracking-tight text-slate-900">
-                    {mode === 'signin' ? 'Club Sign In' : 'Register Player Account'}
+                    {mode === 'signin'
+                      ? 'Club Sign In'
+                      : mode === 'signup'
+                        ? 'Register Player Account'
+                        : 'Reset Your Password'}
                   </h2>
                   <p className="text-sm text-slate-600 mt-1">
                     {mode === 'signin'
                       ? 'Sign in with your personal username or email to access weekly match polls and stats.'
-                      : 'Create your account with a personal username and strong password (min 8 chars).'}
+                      : mode === 'signup'
+                        ? 'Create your account with a personal username and strong password (min 8 chars).'
+                        : 'Enter your email address or personal username and we will email you a password reset link.'}
                   </p>
                 </div>
 
                 {/* Sliding Mode Switcher */}
-                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg relative">
-                  {(['signin', 'signup'] as const).map((tab) => {
-                    const isActive = mode === tab;
-                    return (
-                      <button
-                        key={tab}
-                        type="button"
-                        onClick={() => {
-                          setMode(tab);
-                          setError(null);
-                          setNotice(null);
-                        }}
-                        className={`relative z-10 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
-                          isActive ? 'text-slate-900' : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {isActive && (
-                          <motion.span
-                            layoutId="auth-mode-indicator"
-                            transition={{ type: 'spring', stiffness: 450, damping: 32 }}
-                            className="absolute inset-0 bg-white rounded-md shadow-sm -z-10"
-                          />
-                        )}
-                        {tab === 'signin' ? 'Sign In' : 'Create Account'}
-                      </button>
-                    );
-                  })}
-                </div>
+                {mode !== 'reset' && (
+                  <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg relative">
+                    {(['signin', 'signup'] as const).map((tab) => {
+                      const isActive = mode === tab;
+                      return (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => {
+                            setMode(tab);
+                            setError(null);
+                            setNotice(null);
+                          }}
+                          className={`relative z-10 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap ${
+                            isActive ? 'text-slate-900' : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {isActive && (
+                            <motion.span
+                              layoutId="auth-mode-indicator"
+                              transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                              className="absolute inset-0 bg-white rounded-md shadow-sm -z-10"
+                            />
+                          )}
+                          {tab === 'signin' ? 'Sign In' : 'Create Account'}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <AnimatePresence initial={false}>
                   {error && (
@@ -503,8 +566,8 @@ export const AuthGate: React.FC<AuthGateProps> = ({ unverifiedUser, onUserVerifi
                   )}
                 </AnimatePresence>
 
-                <form onSubmit={handleEmailAuth} className="space-y-4">
-                  {mode === 'signin' ? (
+                {mode === 'reset' ? (
+                  <form onSubmit={handlePasswordReset} className="space-y-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                         Email Address or Personal Username
@@ -512,143 +575,206 @@ export const AuthGate: React.FC<AuthGateProps> = ({ unverifiedUser, onUserVerifi
                       <input
                         type="text"
                         required
-                        value={loginIdentifier}
-                        onChange={(e) => setLoginIdentifier(e.target.value)}
+                        value={resetIdentifier}
+                        onChange={(e) => setResetIdentifier(e.target.value)}
                         placeholder="player@vancouverfc.ca or ali"
                         autoComplete="username"
                         className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
                       />
                     </div>
-                  ) : (
-                    <>
+
+                    <motion.button
+                      type="submit"
+                      disabled={loading}
+                      whileHover={shouldReduceMotion ? undefined : { y: -1 }}
+                      whileTap={shouldReduceMotion ? undefined : { scale: 0.99 }}
+                      className="group relative overflow-hidden w-full py-2.5 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-sm transition-colors disabled:opacity-60 whitespace-nowrap flex items-center justify-center gap-2"
+                    >
+                      <span>{loading ? 'Sending...' : 'Send Password Reset Link'}</span>
+                      {!loading && (
+                        <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+                      )}
+                    </motion.button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('signin');
+                        setError(null);
+                        setNotice(null);
+                      }}
+                      className="w-full py-2 px-3 rounded-lg text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 transition-colors inline-flex items-center justify-center gap-1.5"
+                    >
+                      <ArrowLeft className="w-3.5 h-3.5" />
+                      Back to Sign In
+                    </button>
+                  </form>
+                ) : (
+                  <>
+                    <form onSubmit={handleEmailAuth} className="space-y-4">
+                      {mode === 'signin' ? (
+                        <div>
+                          <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                            Email Address or Personal Username
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={loginIdentifier}
+                            onChange={(e) => setLoginIdentifier(e.target.value)}
+                            placeholder="player@vancouverfc.ca or ali"
+                            autoComplete="username"
+                            className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
+                          />
+                        </div>
+                      ) : (
+                        <>
+                          <div>
+                            <div className="flex items-center justify-between mb-1.5">
+                              <label className="block text-xs font-semibold text-slate-700">
+                                Personal Username <span className="font-normal text-slate-500">(for easy login)</span>
+                              </label>
+                            </div>
+                            <input
+                              type="text"
+                              value={signupUsername}
+                              onChange={(e) =>
+                                setSignupUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
+                              }
+                              placeholder="ali"
+                              maxLength={24}
+                              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow font-mono"
+                            />
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Email Address *</label>
+                            <input
+                              type="email"
+                              required
+                              value={email}
+                              onChange={(e) => setEmail(e.target.value)}
+                              placeholder="player@vancouverfc.ca"
+                              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
+                            />
+                          </div>
+                        </>
+                      )}
+
                       <div>
                         <div className="flex items-center justify-between mb-1.5">
                           <label className="block text-xs font-semibold text-slate-700">
-                            Personal Username <span className="font-normal text-slate-500">(for easy login)</span>
+                            Password {mode === 'signup' && <span className="font-normal text-slate-500">(standard strong)</span>}
                           </label>
+                          {mode === 'signin' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetIdentifier(loginIdentifier);
+                                setMode('reset');
+                                setError(null);
+                                setNotice(null);
+                              }}
+                              className="text-xs font-semibold text-emerald-700 hover:text-emerald-800 hover:underline"
+                            >
+                              Forgot password?
+                            </button>
+                          )}
                         </div>
-                        <input
-                          type="text"
-                          value={signupUsername}
-                          onChange={(e) =>
-                            setSignupUsername(e.target.value.toLowerCase().replace(/[^a-z0-9_.-]/g, ''))
-                          }
-                          placeholder="ali"
-                          maxLength={24}
-                          className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow font-mono"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">Email Address *</label>
-                        <input
-                          type="email"
-                          required
-                          value={email}
-                          onChange={(e) => setEmail(e.target.value)}
-                          placeholder="player@vancouverfc.ca"
-                          className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
-                        />
-                      </div>
-                    </>
-                  )}
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-                      Password {mode === 'signup' && <span className="font-normal text-slate-500">(standard strong)</span>}
-                    </label>
-                    <input
-                      type="password"
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
-                    />
-
-                    {/* Live Strong Password Checklist (Standard OWASP Criteria) */}
-                    {mode === 'signup' && (
-                      <div className="mt-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200 grid grid-cols-2 gap-1.5 text-[11px]">
-                        <div className={`flex items-center gap-1.5 ${pwdMinLen ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
-                          <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdMinLen ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
-                          8+ characters
-                        </div>
-                        <div className={`flex items-center gap-1.5 ${pwdHasUpper ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
-                          <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasUpper ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
-                          Uppercase letter (A-Z)
-                        </div>
-                        <div className={`flex items-center gap-1.5 ${pwdHasLower ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
-                          <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasLower ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
-                          Lowercase letter (a-z)
-                        </div>
-                        <div className={`flex items-center gap-1.5 ${pwdHasDigit ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
-                          <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasDigit ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
-                          Number (0-9)
-                        </div>
-                        <div className={`flex items-center gap-1.5 col-span-2 ${pwdHasSpecial ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
-                          <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasSpecial ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
-                          Special character (!@#$%^&*)
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  <AnimatePresence initial={false}>
-                    {mode === 'signup' && (
-                      <motion.div
-                        key="confirm-password-field"
-                        initial={shouldReduceMotion ? false : { opacity: 0, y: -6 }}
-                        animate={{ opacity: 1, y: 0 }}
-                        exit={shouldReduceMotion ? undefined : { opacity: 0, y: -6 }}
-                        transition={{ duration: 0.18 }}
-                      >
-                        <label className="block text-xs font-semibold text-slate-700 mb-1.5">Confirm Password</label>
                         <input
                           type="password"
                           required
-                          value={confirmPassword}
-                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
                           placeholder="••••••••"
                           className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
                         />
-                      </motion.div>
-                    )}
-                  </AnimatePresence>
 
-                  <motion.button
-                    type="submit"
-                    disabled={loading}
-                    whileHover={shouldReduceMotion ? undefined : { y: -1 }}
-                    whileTap={shouldReduceMotion ? undefined : { scale: 0.99 }}
-                    className="group relative overflow-hidden w-full py-2.5 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-sm transition-colors disabled:opacity-60 whitespace-nowrap flex items-center justify-center gap-2"
-                  >
-                    <span>
-                      {loading
-                        ? 'Processing...'
-                        : mode === 'signin'
-                          ? 'Sign In to Club'
-                          : 'Create Account & Send Confirmation'}
-                    </span>
-                    {!loading && (
-                      <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
-                    )}
-                  </motion.button>
-                </form>
+                        {/* Live Strong Password Checklist (Standard OWASP Criteria) */}
+                        {mode === 'signup' && (
+                          <div className="mt-2.5 p-2.5 rounded-lg bg-slate-50 border border-slate-200 grid grid-cols-2 gap-1.5 text-[11px]">
+                            <div className={`flex items-center gap-1.5 ${pwdMinLen ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                              <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdMinLen ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
+                              8+ characters
+                            </div>
+                            <div className={`flex items-center gap-1.5 ${pwdHasUpper ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                              <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasUpper ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
+                              Uppercase letter (A-Z)
+                            </div>
+                            <div className={`flex items-center gap-1.5 ${pwdHasLower ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                              <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasLower ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
+                              Lowercase letter (a-z)
+                            </div>
+                            <div className={`flex items-center gap-1.5 ${pwdHasDigit ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                              <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasDigit ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
+                              Number (0-9)
+                            </div>
+                            <div className={`flex items-center gap-1.5 col-span-2 ${pwdHasSpecial ? 'text-emerald-700 font-semibold' : 'text-slate-500'}`}>
+                              <span className={`w-3.5 h-3.5 rounded-full flex items-center justify-center text-[9px] ${pwdHasSpecial ? 'bg-emerald-600 text-white' : 'bg-slate-200 text-slate-600'}`}>✓</span>
+                              Special character (!@#$%^&*)
+                            </div>
+                          </div>
+                        )}
+                      </div>
 
-                <div className="relative flex items-center py-1">
-                  <div className="flex-1 border-t border-slate-200" />
-                  <span className="px-3 text-[11px] font-medium text-slate-400 uppercase tracking-wider">
-                    or
-                  </span>
-                  <div className="flex-1 border-t border-slate-200" />
-                </div>
+                      <AnimatePresence initial={false}>
+                        {mode === 'signup' && (
+                          <motion.div
+                            key="confirm-password-field"
+                            initial={shouldReduceMotion ? false : { opacity: 0, y: -6 }}
+                            animate={{ opacity: 1, y: 0 }}
+                            exit={shouldReduceMotion ? undefined : { opacity: 0, y: -6 }}
+                            transition={{ duration: 0.18 }}
+                          >
+                            <label className="block text-xs font-semibold text-slate-700 mb-1.5">Confirm Password</label>
+                            <input
+                              type="password"
+                              required
+                              value={confirmPassword}
+                              onChange={(e) => setConfirmPassword(e.target.value)}
+                              placeholder="••••••••"
+                              className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:border-emerald-600 transition-shadow"
+                            />
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
 
-                <GoogleSignInButton
-                  onClick={handleGoogleSignIn}
-                  disabled={loading}
-                  loading={googleLoading}
-                  fullWidth
-                />
+                      <motion.button
+                        type="submit"
+                        disabled={loading}
+                        whileHover={shouldReduceMotion ? undefined : { y: -1 }}
+                        whileTap={shouldReduceMotion ? undefined : { scale: 0.99 }}
+                        className="group relative overflow-hidden w-full py-2.5 px-4 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold text-sm transition-colors disabled:opacity-60 whitespace-nowrap flex items-center justify-center gap-2"
+                      >
+                        <span>
+                          {loading
+                            ? 'Processing...'
+                            : mode === 'signin'
+                              ? 'Sign In to Club'
+                              : 'Create Account & Send Confirmation'}
+                        </span>
+                        {!loading && (
+                          <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+                        )}
+                      </motion.button>
+                    </form>
+
+                    <div className="relative flex items-center py-1">
+                      <div className="flex-1 border-t border-slate-200" />
+                      <span className="px-3 text-[11px] font-medium text-slate-400 uppercase tracking-wider">
+                        or
+                      </span>
+                      <div className="flex-1 border-t border-slate-200" />
+                    </div>
+
+                    <GoogleSignInButton
+                      onClick={handleGoogleSignIn}
+                      disabled={loading}
+                      loading={googleLoading}
+                      fullWidth
+                    />
+                  </>
+                )}
               </motion.div>
             )}
           </AnimatePresence>

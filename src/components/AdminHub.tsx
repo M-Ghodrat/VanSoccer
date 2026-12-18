@@ -5,7 +5,7 @@ import {
 } from '../utils/playerBusinesses';
 import React, { useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
-import { collection, onSnapshot, deleteDoc, doc, getDoc, serverTimestamp, setDoc, updateDoc, writeBatch } from 'firebase/firestore';
+import { collection, onSnapshot, deleteDoc, doc, getDoc, query, serverTimestamp, setDoc, updateDoc, where, writeBatch } from 'firebase/firestore';
 import {
   Briefcase,
   Camera,
@@ -17,6 +17,7 @@ import {
   Plus,
   Search,
   Shield,
+  ShieldCheck,
   Trash2,
   Upload,
   User as UserIcon,
@@ -28,6 +29,7 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   DropInMatch,
   getPlayerBusinesses,
+  isPlayerTechnicalCommittee,
   MAX_PLAYER_BUSINESSES,
   normalizeSafeHttpUrl,
   normalizeSafeImageUrl,
@@ -77,7 +79,8 @@ export const AdminHub: React.FC<AdminHubProps> = ({
     mode: 'pending' | 'approved';
     uid: string;
     playerName: string;
-    imageSrc: string;
+    profileImageSrc: string;
+    fieldImageSrc: string;
     initialSkinTone?: string;
   } | null>(null);
   const [savingCroppedPhoto, setSavingCroppedPhoto] = useState(false);
@@ -120,6 +123,15 @@ export const AdminHub: React.FC<AdminHubProps> = ({
     setApprovedUids(new Set(snapshot.docs.map((record) => record.id)));
   }, (error) => setError(error.message)), []);
 
+  const [techCommitteeUids, setTechCommitteeUids] = useState<Set<string>>(new Set());
+  useEffect(() => onSnapshot(
+    query(collection(db, 'technical_committee'), where('uid', '>', '')),
+    (snapshot) => {
+      setTechCommitteeUids(new Set(snapshot.docs.map((record) => record.id)));
+    },
+    (error) => setError(error.message)
+  ), []);
+
   const changeMembership = async (uid: string, approve: boolean) => {
     setError(null);
     try {
@@ -131,6 +143,48 @@ export const AdminHub: React.FC<AdminHubProps> = ({
       }
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Could not update membership.');
+    }
+  };
+
+  const handleTechnicalCommitteeToggle = async (
+    targetPlayer: PlayerProfile,
+    nextMember: boolean
+  ) => {
+    setError(null);
+    setNotice(null);
+    setBusyUid(targetPlayer.uid);
+    try {
+      const batch = writeBatch(db);
+      const tcRef = doc(db, 'technical_committee', targetPlayer.uid);
+      if (nextMember) {
+        batch.set(tcRef, {
+          uid: targetPlayer.uid,
+          grantedBy: user.uid,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        batch.delete(tcRef);
+      }
+      batch.update(doc(db, 'players', targetPlayer.uid), {
+        isTechnicalCommittee: nextMember,
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      setNotice(
+        nextMember
+          ? `Added ${targetPlayer.firstName} ${targetPlayer.lastName} to the Technical Committee.`
+          : `Removed ${targetPlayer.firstName} ${targetPlayer.lastName} from the Technical Committee.`
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.WRITE, `technical_committee/${targetPlayer.uid}`);
+      } catch (wrapped) {
+        setError(
+          wrapped instanceof Error ? wrapped.message : 'Failed to update Technical Committee role.'
+        );
+      }
+    } finally {
+      setBusyUid(null);
     }
   };
 
@@ -317,7 +371,8 @@ export const AdminHub: React.FC<AdminHubProps> = ({
           mode: 'approved',
           uid: targetPlayer.uid,
           playerName: `${targetPlayer.firstName} ${targetPlayer.lastName}`,
-          imageSrc: reader.result,
+          profileImageSrc: reader.result,
+          fieldImageSrc: targetPlayer.approvedPitchPhotoUrl || reader.result,
           initialSkinTone: targetPlayer.pitchSkinTone || '',
         });
       } else {
@@ -336,13 +391,15 @@ export const AdminHub: React.FC<AdminHubProps> = ({
     setError(null);
     setNotice(null);
     setSavingCroppedPhoto(true);
-    const { mode, uid, playerName } = adminCropTarget;
+    const { mode, uid, playerName, profileImageSrc, fieldImageSrc } = adminCropTarget;
+    const finalProfileData = profilePhotoDataUrl || profileImageSrc || pitchPhotoDataUrl;
+    const finalPitchData = pitchPhotoDataUrl || fieldImageSrc || finalProfileData;
 
     try {
       if (mode === 'pending') {
         await updateDoc(doc(db, 'player_photos', uid), {
-          pendingPhotoData: profilePhotoDataUrl,
-          pendingPitchPhotoData: pitchPhotoDataUrl,
+          pendingPhotoData: finalProfileData,
+          pendingPitchPhotoData: finalPitchData,
           pitchSkinTone: skinTone,
         });
         setFallbackSubmissions((prev) =>
@@ -350,18 +407,18 @@ export const AdminHub: React.FC<AdminHubProps> = ({
             s.uid === uid
               ? {
                   ...s,
-                  pendingPhotoData: profilePhotoDataUrl,
-                  pendingPitchPhotoData: pitchPhotoDataUrl,
+                  pendingPhotoData: finalProfileData,
+                  pendingPitchPhotoData: finalPitchData,
                   pitchSkinTone: skinTone,
                 }
               : s
           )
         );
-        setNotice(`Updated framing for ${playerName}'s pending photo. You can approve it whenever ready.`);
+        setNotice(`Updated framing for ${playerName}'s pending photos. You can approve them whenever ready.`);
       } else {
         await updateDoc(doc(db, 'players', uid), {
-          approvedPhotoUrl: profilePhotoDataUrl,
-          approvedPitchPhotoUrl: pitchPhotoDataUrl,
+          approvedPhotoUrl: finalProfileData,
+          approvedPitchPhotoUrl: finalPitchData,
           pitchSkinTone: skinTone,
           photoStatus: 'approved',
           updatedAt: serverTimestamp(),
@@ -429,6 +486,10 @@ export const AdminHub: React.FC<AdminHubProps> = ({
 
       await updateDoc(doc(db, 'players', targetPlayer.uid), {
         role: nextRole,
+        isTechnicalCommittee:
+          nextRole === 'admin' || nextRole === 'manager'
+            ? true
+            : techCommitteeUids.has(targetPlayer.uid),
         updatedAt: serverTimestamp(),
       });
 
@@ -777,7 +838,8 @@ export const AdminHub: React.FC<AdminHubProps> = ({
                                   playerName: player
                                     ? `${player.firstName} ${player.lastName}`
                                     : sub.uid,
-                                  imageSrc: sub.pendingPhotoData,
+                                  profileImageSrc: sub.pendingPhotoData,
+                                  fieldImageSrc: sub.pendingPitchPhotoData || sub.pendingPhotoData,
                                   initialSkinTone:
                                     sub.pitchSkinTone || player?.pitchSkinTone || '',
                                 })
@@ -878,9 +940,23 @@ export const AdminHub: React.FC<AdminHubProps> = ({
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <div className="p-4 border-b border-slate-200 flex items-center gap-2">
-              <Shield className="w-4 h-4 text-emerald-700" />
-              <h2 className="text-sm font-semibold text-slate-900">Access Levels ({players.length} Members)</h2>
+            <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Shield className="w-4 h-4 text-emerald-700" />
+                <h2 className="text-sm font-semibold text-slate-900">Access Levels ({players.length} Members)</h2>
+              </div>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 border border-sky-200 text-[11px] font-semibold text-sky-800">
+                <ShieldCheck className="w-3.5 h-3.5 text-sky-600" />
+                Technical Committee:{' '}
+                {
+                  players.filter(
+                    (p) =>
+                      !isTestPlayerUid(p.uid) &&
+                      (isPlayerTechnicalCommittee(p) || techCommitteeUids.has(p.uid))
+                  ).length
+                }{' '}
+                members (Admins, Managers &amp; standalone TC)
+              </span>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -890,6 +966,7 @@ export const AdminHub: React.FC<AdminHubProps> = ({
                     <th className="py-3 px-4 font-semibold">Email</th>
                     <th className="py-3 px-4 font-semibold">Photo</th>
                     <th className="py-3 px-4 font-semibold">Current Role</th>
+                    <th className="py-3 px-4 font-semibold">Technical Committee</th>
                     <th className="py-3 px-4 font-semibold text-right">Change Access Level</th>
                   </tr>
                 </thead>
@@ -897,6 +974,8 @@ export const AdminHub: React.FC<AdminHubProps> = ({
                   {players.map((p) => {
                     const priv = privateById.get(p.uid);
                     const isTest = isTestPlayerUid(p.uid);
+                    const isRoleIncludedTc = p.role === 'admin' || p.role === 'manager';
+                    const isStandaloneTc = !isRoleIncludedTc && (techCommitteeUids.has(p.uid) || Boolean(p.isTechnicalCommittee));
                     return (
                       <tr key={p.uid} className="hover:bg-slate-50">
                         <td className="py-3 px-4 font-semibold text-slate-900">
@@ -934,7 +1013,8 @@ export const AdminHub: React.FC<AdminHubProps> = ({
                                     mode: 'approved',
                                     uid: p.uid,
                                     playerName: `${p.firstName} ${p.lastName}`,
-                                    imageSrc: p.approvedPhotoUrl,
+                                    profileImageSrc: p.approvedPhotoUrl,
+                                    fieldImageSrc: p.approvedPitchPhotoUrl || p.approvedPhotoUrl,
                                     initialSkinTone: p.pitchSkinTone || '',
                                   })
                                 }
@@ -954,7 +1034,29 @@ export const AdminHub: React.FC<AdminHubProps> = ({
                             </label>
                           </div>
                         </td>
-                        <td className="py-3 px-4 font-mono-tabular font-semibold text-slate-900">{p.role}</td>
+                        <td className="py-3 px-4 font-mono-tabular font-semibold text-slate-900 capitalize">{p.role}</td>
+                        <td className="py-3 px-4">
+                          {isRoleIncludedTc ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
+                              <ShieldCheck className="w-3 h-3 text-emerald-600" />
+                              Included ({p.role === 'admin' ? 'Admin' : 'Manager'})
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyUid === p.uid || isTest}
+                              onClick={() => handleTechnicalCommitteeToggle(p, !isStandaloneTc)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md border text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-40 ${
+                                isStandaloneTc
+                                  ? 'bg-sky-50 border-sky-300 text-sky-800 hover:bg-sky-100'
+                                  : 'bg-white border-slate-200 text-slate-600 hover:border-sky-300 hover:text-sky-700'
+                              }`}
+                            >
+                              <ShieldCheck className="w-3 h-3" />
+                              {isStandaloneTc ? 'Member (Remove)' : 'Add to TC'}
+                            </button>
+                          )}
+                        </td>
                         <td className="py-3 px-4 text-right">
                           <select
                             disabled={busyUid === p.uid || p.uid === user.uid || isTest}
@@ -1368,12 +1470,13 @@ export const AdminHub: React.FC<AdminHubProps> = ({
 
       {adminCropTarget && (
         <CircularPhotoCropper
-          key={`${adminCropTarget.uid}_${adminCropTarget.imageSrc.slice(-24)}`}
-          imageSrc={adminCropTarget.imageSrc}
-          title={`Adjust Photo · ${adminCropTarget.playerName}`}
+          key={`${adminCropTarget.uid}_${adminCropTarget.profileImageSrc.slice(-16)}_${adminCropTarget.fieldImageSrc.slice(-16)}`}
+          profileImageSrc={adminCropTarget.profileImageSrc}
+          fieldImageSrc={adminCropTarget.fieldImageSrc}
+          title={`Adjust Photos · ${adminCropTarget.playerName}`}
           busy={savingCroppedPhoto}
           confirmLabel={
-            adminCropTarget.mode === 'pending' ? 'Save Adjusted Pending Photo' : 'Save & Approve Photo'
+            adminCropTarget.mode === 'pending' ? 'Save Adjusted Pending Photos' : 'Save & Approve Photos'
           }
           initialSkinTone={adminCropTarget.initialSkinTone || undefined}
           externalError={error}

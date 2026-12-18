@@ -175,6 +175,33 @@ export function normalizeSafeImageUrl(raw: string): string {
   return normalizeSafeHttpUrl(trimmed);
 }
 
+export interface PlayerSkillSet {
+  attack: number;
+  technique: number;
+  stamina: number;
+  defense: number;
+  speed: number;
+  physics: number;
+  overall: number;
+}
+
+export function computeOverallFromSkills(
+  skills: Pick<
+    PlayerSkillSet,
+    'attack' | 'technique' | 'stamina' | 'defense' | 'speed' | 'physics'
+  >
+): number {
+  return Math.round(
+    (skills.attack +
+      skills.technique +
+      skills.stamina +
+      skills.defense +
+      skills.speed +
+      skills.physics) /
+      6
+  );
+}
+
 export interface PlayerProfile {
   uid: string;
   firstName: string;
@@ -187,12 +214,25 @@ export interface PlayerProfile {
   pitchCollarStyle?: PitchCollarStyle;
   pitchSkinTone?: string;
   role: UserRole;
+  isTechnicalCommittee?: boolean;
+  selfSkills?: PlayerSkillSet;
   appearances: number;
   username?: string;
   business?: PlayerBusinessInfo | null;
   businesses?: PlayerBusinessInfo[];
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export function isPlayerTechnicalCommittee(
+  profile?: Pick<PlayerProfile, 'role' | 'isTechnicalCommittee'> | null
+): boolean {
+  if (!profile) return false;
+  return (
+    profile.role === 'admin' ||
+    profile.role === 'manager' ||
+    Boolean(profile.isTechnicalCommittee)
+  );
 }
 
 export function getPlayerBusinesses(
@@ -337,6 +377,7 @@ export interface AggregatedPlayerRating {
   avgSpeed: number;
   avgPhysics: number;
   ratingCount: number;
+  source: 'committee' | 'self' | 'default';
   consensusPositions: string[];
 }
 
@@ -364,12 +405,15 @@ export interface ClubSettings {
   pollOpenDay: number; // 0 = Sun .. 6 = Sat (default 1 = Mon)
   pollOpenTime: string; // "12:00"
   pollLockDay: number; // default 3 = Wed
-  pollLockTime: string; // "18:00"
-  matchDay: number; // default 4 = Thu
-  matchTime: string; // "20:00"
+  pollLockTime: string; // "19:30"
+  pollDeadlineDay?: number; // 0 = Sun .. 6 = Sat (default matchDay = Wed)
+  pollDeadlineTime?: string; // "19:30" (7:30 PM default)
+  matchDay: number; // default 3 = Wed
+  matchTime: string; // "21:00"
   matchLocation: string;
   defaultTeamColors: string[];
   maxPlayers?: number; // Player cap before low-chance waiting list (default 22)
+  monthlyFee?: number; // Standard monthly membership fee in CAD (default 25)
   skillArrowThresholds?: SkillArrowThresholds; // 4 ascending cutoffs for 5 skill arrows
   updatedBy: string;
   updatedAt?: unknown;
@@ -477,6 +521,7 @@ export interface DropInMatch {
   kickoffIso: string;
   pollOpensAtIso: string;
   pollLocksAtIso: string;
+  pollReopened?: boolean;
   status: MatchStatus;
   teamCount: 2 | 3 | 4;
   teamColors: string[];

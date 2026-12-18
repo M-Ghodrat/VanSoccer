@@ -46,9 +46,16 @@ service cloud.firestore {
       );
     }
 
+    function isTechnicalCommittee() {
+      return isVerifiedUser() && (
+        isManager() ||
+        exists(/databases/$(database)/documents/technical_committee/$(request.auth.uid))
+      );
+    }
+
     function isClubMember() {
       return isVerifiedUser() && (
-        isManager() || exists(/databases/$(database)/documents/members/$(request.auth.uid))
+        isTechnicalCommittee() || exists(/databases/$(database)/documents/members/$(request.auth.uid))
       );
     }
 
@@ -79,6 +86,27 @@ service cloud.firestore {
         && isValidId(data.uid)
         && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
         && data.createdAt is timestamp;
+    }
+
+    function isValidTechnicalCommittee(data) {
+      return data.keys().hasAll(['uid', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSkillSet(s) {
+      return s is map
+        && s.keys().hasAll(['attack', 'technique', 'stamina', 'defense', 'speed', 'physics', 'overall'])
+        && s.keys().hasOnly(['attack', 'technique', 'stamina', 'defense', 'speed', 'physics', 'overall'])
+        && s.attack is number && s.attack >= 0 && s.attack <= 100
+        && s.technique is number && s.technique >= 0 && s.technique <= 100
+        && s.stamina is number && s.stamina >= 0 && s.stamina <= 100
+        && s.defense is number && s.defense >= 0 && s.defense <= 100
+        && s.speed is number && s.speed >= 0 && s.speed <= 100
+        && s.physics is number && s.physics >= 0 && s.physics <= 100
+        && s.overall is number && s.overall >= 0 && s.overall <= 100;
     }
 
     function isSafeHttpUrl(url) {
@@ -125,8 +153,8 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid', 'firstName', 'lastName', 'age', 'favoritePositions',
           'photoStatus', 'approvedPhotoUrl', 'approvedPitchPhotoUrl',
-          'pitchCollarStyle', 'pitchSkinTone', 'role', 'appearances',
-          'username',
+          'pitchCollarStyle', 'pitchSkinTone', 'role', 'isTechnicalCommittee',
+          'selfSkills', 'appearances', 'username',
           'business', 'businesses', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -144,6 +172,8 @@ service cloud.firestore {
         && (!('pitchCollarStyle' in data) || data.pitchCollarStyle == null || data.pitchCollarStyle == '' || data.pitchCollarStyle in ['crew', 'polo', 'high'])
         && (!('pitchSkinTone' in data) || data.pitchSkinTone == null || data.pitchSkinTone == '' || (data.pitchSkinTone is string && data.pitchSkinTone.size() <= 16 && data.pitchSkinTone.matches('^#[0-9a-fA-F]{6}$')))
         && data.role in ['player', 'manager', 'admin']
+        && (!('isTechnicalCommittee' in data) || data.isTechnicalCommittee is bool)
+        && (!('selfSkills' in data) || data.selfSkills == null || isValidSkillSet(data.selfSkills))
         && data.appearances is number && data.appearances >= 0 && data.appearances <= 10000
         && (!('username' in data) || data.username == null || (data.username is string && data.username.size() >= 3 && data.username.size() <= 24 && data.username.matches('^[a-zA-Z0-9_.-]+$')))
         && (!('business' in data) || data.business == null || data.business is map)
@@ -214,13 +244,16 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'pollOpenDay', 'pollOpenTime', 'pollLockDay', 'pollLockTime',
+          'pollDeadlineDay', 'pollDeadlineTime',
           'matchDay', 'matchTime', 'matchLocation', 'defaultTeamColors',
-          'maxPlayers', 'skillArrowThresholds', 'updatedBy', 'updatedAt'
+          'maxPlayers', 'monthlyFee', 'skillArrowThresholds', 'updatedBy', 'updatedAt'
         ])
         && data.pollOpenDay is number && data.pollOpenDay >= 0 && data.pollOpenDay <= 6
         && data.pollOpenTime is string && data.pollOpenTime.size() == 5 && data.pollOpenTime.matches('^[0-9]{2}:[0-9]{2}$')
         && data.pollLockDay is number && data.pollLockDay >= 0 && data.pollLockDay <= 6
         && data.pollLockTime is string && data.pollLockTime.size() == 5 && data.pollLockTime.matches('^[0-9]{2}:[0-9]{2}$')
+        && (!('pollDeadlineDay' in data) || (data.pollDeadlineDay is number && data.pollDeadlineDay >= 0 && data.pollDeadlineDay <= 6))
+        && (!('pollDeadlineTime' in data) || (data.pollDeadlineTime is string && data.pollDeadlineTime.size() == 5 && data.pollDeadlineTime.matches('^[0-9]{2}:[0-9]{2}$')))
         && data.matchDay is number && data.matchDay >= 0 && data.matchDay <= 6
         && data.matchTime is string && data.matchTime.size() == 5 && data.matchTime.matches('^[0-9]{2}:[0-9]{2}$')
         && data.matchLocation is string && data.matchLocation.size() >= 1 && data.matchLocation.size() <= 120
@@ -230,6 +263,7 @@ service cloud.firestore {
         && data.defaultTeamColors[2] is string && data.defaultTeamColors[2].size() >= 1 && data.defaultTeamColors[2].size() <= 30
         && data.defaultTeamColors[3] is string && data.defaultTeamColors[3].size() >= 1 && data.defaultTeamColors[3].size() <= 30
         && (!('maxPlayers' in data) || (data.maxPlayers is number && data.maxPlayers >= 4 && data.maxPlayers <= 100))
+        && (!('monthlyFee' in data) || (data.monthlyFee is number && data.monthlyFee >= 1 && data.monthlyFee <= 1000))
         && (!('skillArrowThresholds' in data) || (
           data.skillArrowThresholds is list
           && data.skillArrowThresholds.size() == 4
@@ -273,7 +307,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'id', 'title', 'weekKey', 'location', 'kickoffIso',
-          'pollOpensAtIso', 'pollLocksAtIso', 'status', 'teamCount',
+          'pollOpensAtIso', 'pollLocksAtIso', 'pollReopened', 'status', 'teamCount',
           'teamColors', 'aiOriginalFormation', 'currentFormation',
           'finalizedPlayerTeams', 'formationAttendingUids', 'postGameStats',
           'createdBy', 'createdAt', 'updatedAt'
@@ -285,6 +319,7 @@ service cloud.firestore {
         && data.kickoffIso is string && data.kickoffIso.size() >= 10 && data.kickoffIso.size() <= 40
         && data.pollOpensAtIso is string && data.pollOpensAtIso.size() >= 10 && data.pollOpensAtIso.size() <= 40
         && data.pollLocksAtIso is string && data.pollLocksAtIso.size() >= 10 && data.pollLocksAtIso.size() <= 40
+        && (!('pollReopened' in data) || data.pollReopened is bool)
         && data.status in ['open', 'locked', 'completed']
         && data.teamCount in [2, 3, 4]
         && data.teamColors is list && data.teamColors.size() >= 2 && data.teamColors.size() <= 4
@@ -463,6 +498,16 @@ service cloud.firestore {
       allow delete: if isValidId(uid) && isAdmin();
     }
 
+    match /technical_committee/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isTechnicalCommittee());
+      allow list: if isTechnicalCommittee() && resource.data.uid > '';
+      allow create: if isValidId(uid) && isAdmin() && isValidTechnicalCommittee(incoming())
+        && incoming().uid == uid && incoming().createdAt == request.time;
+      allow update: if isValidId(uid) && isAdmin() && isValidTechnicalCommittee(incoming())
+        && incoming().uid == existing().uid && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(uid) && isAdmin();
+    }
+
     function isPublicBusinessList(data) {
       return !('business' in data)
         && (!('businesses' in data) || isValidPlayerBusinessesList(data.businesses, true));
@@ -496,6 +541,7 @@ service cloud.firestore {
           (
             isOwner(uid)
             && incoming().role == 'player'
+            && (!('isTechnicalCommittee' in incoming()) || incoming().isTechnicalCommittee == false)
             && incoming().photoStatus in ['none', 'pending']
             && incoming().approvedPhotoUrl == ''
             && (!('approvedPitchPhotoUrl' in incoming()) || incoming().approvedPitchPhotoUrl == '')
@@ -584,24 +630,25 @@ service cloud.firestore {
     }
 
     match /player_ratings/{ratingId} {
-      allow get: if isValidId(ratingId) && isManager();
-      allow list: if isManager() && resource.data.skill >= 0 && resource.data.skill <= 100;
+      allow get: if isValidId(ratingId) && isClubMember();
+      allow list: if isClubMember() && resource.data.skill >= 0 && resource.data.skill <= 100;
       allow create: if isValidId(ratingId)
         && isVerifiedUser()
-        && isManager()
+        && isTechnicalCommittee()
         && isValidPlayerRating(incoming())
+        && ratingId == incoming().playerId + '_' + request.auth.uid
         && incoming().managerId == request.auth.uid
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/players/$(incoming().playerId));
       allow update: if isValidId(ratingId)
         && isVerifiedUser()
-        && isManager()
+        && isTechnicalCommittee()
         && isValidPlayerRating(incoming())
         && incoming().playerId == existing().playerId
         && incoming().managerId == existing().managerId
         && (isAdmin() || existing().managerId == request.auth.uid)
         && incoming().updatedAt == request.time;
-      allow delete: if isValidId(ratingId) && isVerifiedUser() && (isAdmin() || (isManager() && existing().managerId == request.auth.uid));
+      allow delete: if isValidId(ratingId) && isVerifiedUser() && (isAdmin() || (isTechnicalCommittee() && existing().managerId == request.auth.uid));
     }
 
     match /settings/{settingId} {
@@ -644,7 +691,7 @@ service cloud.firestore {
           isAdmin() ||
           (
             existing().status != 'completed' && (
-              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'kickoffIso', 'pollOpensAtIso', 'pollLocksAtIso', 'status', 'teamCount', 'teamColors', 'updatedAt']) ||
+              incoming().diff(existing()).affectedKeys().hasOnly(['title', 'location', 'kickoffIso', 'pollOpensAtIso', 'pollLocksAtIso', 'pollReopened', 'status', 'teamCount', 'teamColors', 'updatedAt']) ||
               incoming().diff(existing()).affectedKeys().hasOnly(['aiOriginalFormation', 'currentFormation', 'teamCount', 'teamColors', 'formationAttendingUids', 'updatedAt']) ||
               incoming().diff(existing()).affectedKeys().hasOnly(['currentFormation', 'formationAttendingUids', 'teamColors', 'status', 'finalizedPlayerTeams', 'updatedAt'])
             )
@@ -657,9 +704,16 @@ service cloud.firestore {
       match /votes/{uid} {
         allow get: if isValidId(matchId) && isValidId(uid) && isClubMember();
         allow list: if isValidId(matchId) && isClubMember() && resource.data.matchId == matchId;
-        // Player RSVPs go through the attendance function. Staff retain manual roster controls.
         allow create, update: if isValidId(matchId) && isValidId(uid)
-          && isManager()
+          && exists(/databases/$(database)/documents/matches/$(matchId))
+          && (
+            isManager() ||
+            (
+              isOwner(uid)
+              && isClubMember()
+              && get(/databases/$(database)/documents/matches/$(matchId)).data.status == 'open'
+            )
+          )
           && isValidVote(incoming())
           && incoming().uid == uid
           && incoming().matchId == matchId
@@ -669,9 +723,17 @@ service cloud.firestore {
             incoming().joinedAt == null ||
             incoming().joinedAt == request.time ||
             (resource != null && 'joinedAt' in existing() && incoming().joinedAt == existing().joinedAt)
-          )
-          && exists(/databases/$(database)/documents/matches/$(matchId));
-        allow delete: if isValidId(matchId) && isValidId(uid) && isManager();
+          );
+        allow delete: if isValidId(matchId) && isValidId(uid)
+          && exists(/databases/$(database)/documents/matches/$(matchId))
+          && (
+            isManager() ||
+            (
+              isOwner(uid)
+              && isClubMember()
+              && get(/databases/$(database)/documents/matches/$(matchId)).data.status == 'open'
+            )
+          );
       }
     }
 
@@ -730,7 +792,7 @@ service cloud.firestore {
       allow get: if isValidId(notificationId) && isClubMember() && (isOwner(existing().recipientUid) || isManager());
       allow list: if isClubMember() && resource.data.recipientUid == request.auth.uid;
       allow create: if isValidId(notificationId)
-        && isManager()
+        && (isManager() || (isClubMember() && incoming().type == 'waitlist_promoted'))
         && isValidNotification(incoming())
         && incoming().id == notificationId
         && incoming().createdBy == request.auth.uid

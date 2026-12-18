@@ -1,20 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
-import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { deleteDoc, doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { AnimatePresence, motion, PanInfo, useReducedMotion } from 'motion/react';
 import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Loader2,
+  Lock,
   RotateCcw,
   Save,
   Search,
+  ShieldCheck,
+  Trash2,
   UserCheck,
   X,
 } from 'lucide-react';
 import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
+  computeOverallFromSkills,
   DropInMatch,
   normalizeSkillArrowThresholds,
   PlayerProfile,
@@ -38,6 +42,7 @@ interface PlayerRatingDeckProps {
   completedMatches: DropInMatch[];
   skillArrowThresholds?: SkillArrowThresholds;
   canEdit?: boolean;
+  technicalCommitteeCount?: number;
 }
 
 const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
@@ -54,6 +59,7 @@ interface SinglePlayerCardProps {
   hasNext: boolean;
   skillArrowThresholds: SkillArrowThresholds;
   canEdit: boolean;
+  technicalCommitteeCount: number;
   onAdvanceNext: () => void;
 }
 
@@ -273,6 +279,7 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
   hasNext,
   skillArrowThresholds,
   canEdit,
+  technicalCommitteeCount,
   onAdvanceNext,
 }) => {
   const myRating = useMemo(
@@ -280,25 +287,24 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
     [canEdit, playerRatings, user.uid]
   );
 
-  const hasAnyRating = playerRatings.length > 0;
   const agg = useMemo(
     () => aggregatePlayerRatings(player, playerRatings),
     [player, playerRatings]
   );
+  const hasAnyRating = agg.source !== 'default';
 
   const resolveInitialStr = (
     myVal: number | undefined,
     myLegacyFallback: number | undefined,
     aggVal: number
   ): string => {
-    if (myRating) {
+    if (canEdit && myRating) {
       const v = typeof myVal === 'number' ? myVal : myLegacyFallback;
       return typeof v === 'number' ? String(Math.round(v)) : '';
     }
     return hasAnyRating ? String(Math.round(aggVal)) : '';
   };
 
-  const initialOverall = resolveInitialStr(myRating?.overall, myRating?.skill, agg.avgOverall);
   const initialRadar: Record<RadarStatKey, string> = {
     attack: resolveInitialStr(myRating?.attack, myRating?.skill, agg.avgAttack),
     technique: resolveInitialStr(myRating?.technique, myRating?.skill, agg.avgTechnique),
@@ -309,27 +315,26 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
   };
 
   const initialPos =
-    myRating?.assessedPositions && myRating.assessedPositions.length > 0
+    canEdit && myRating?.assessedPositions && myRating.assessedPositions.length > 0
       ? myRating.assessedPositions
-      : hasAnyRating && agg.consensusPositions.length > 0
+      : agg.ratingCount > 0 && agg.consensusPositions.length > 0
         ? agg.consensusPositions
         : player.favoritePositions;
 
-  const [overallStr, setOverallStr] = useState<string>(initialOverall);
   const [radarStrs, setRadarStrs] = useState<Record<RadarStatKey, string>>(initialRadar);
   const [pos1, setPos1] = useState<string>(initialPos[0] || '');
   const [pos2, setPos2] = useState<string>(initialPos[1] || '');
   const [pos3, setPos3] = useState<string>(initialPos[2] || '');
   const [activePosSlot, setActivePosSlot] = useState<1 | 2 | 3 | null>(null);
-  const [notes, setNotes] = useState<string>(myRating?.notes || '');
   const [saving, setSaving] = useState(false);
-  const [savedToast, setSavedToast] = useState(false);
+  const [removingVote, setRemovingVote] = useState(false);
+  const [savedToast, setSavedToast] = useState<string | null>(null);
   const [cardError, setCardError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
 
   const ratingSyncKey = [
     player.uid,
-    myRating?.overall ?? myRating?.skill ?? '',
+    canEdit ? 'edit' : 'view',
     myRating?.attack ?? '',
     myRating?.technique ?? '',
     myRating?.stamina ?? '',
@@ -337,21 +342,20 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
     myRating?.speed ?? '',
     myRating?.physics ?? '',
     myRating?.assessedPositions?.join(',') ?? '',
-    myRating?.notes ?? '',
+    agg.source,
     agg.ratingCount,
+    agg.avgOverall,
   ].join('_');
 
   useEffect(() => {
-    setOverallStr(initialOverall);
     setRadarStrs(initialRadar);
     setPos1(initialPos[0] || '');
     setPos2(initialPos[1] || '');
     setPos3(initialPos[2] || '');
     setActivePosSlot(null);
-    setNotes(myRating?.notes || '');
     setImgFailed(false);
     setCardError(null);
-    setSavedToast(false);
+    setSavedToast(null);
   }, [ratingSyncKey]);
 
   const originalPositions = player.favoritePositions.filter(Boolean);
@@ -377,7 +381,6 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
     setCardError(null);
   };
 
-  const numericOverall = parseRatingStr(overallStr);
   const numericRadar = {
     attack: parseRatingStr(radarStrs.attack),
     technique: parseRatingStr(radarStrs.technique),
@@ -387,11 +390,21 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
     physics: parseRatingStr(radarStrs.physics),
   };
 
-  const radarMean = useMemo(() => {
+  const computedOverall = useMemo(() => {
     const vals = RADAR_STAT_KEYS.map((k) => numericRadar[k]).filter(
       (v): v is number => v !== null
     );
     if (vals.length === 0) return null;
+    if (vals.length === 6) {
+      return computeOverallFromSkills({
+        attack: numericRadar.attack!,
+        technique: numericRadar.technique!,
+        stamina: numericRadar.stamina!,
+        defense: numericRadar.defense!,
+        speed: numericRadar.speed!,
+        physics: numericRadar.physics!,
+      });
+    }
     return Math.round(vals.reduce((s, v) => s + v, 0) / vals.length);
   }, [
     numericRadar.attack,
@@ -402,14 +415,36 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
     numericRadar.physics,
   ]);
 
-  const saveEvaluation = async (advanceAfter: boolean) => {
-    setCardError(null);
-    setSavedToast(false);
+  const cardRadarForDisplay = canEdit
+    ? numericRadar
+    : hasAnyRating
+      ? {
+          attack: agg.avgAttack,
+          technique: agg.avgTechnique,
+          stamina: agg.avgStamina,
+          defense: agg.avgDefense,
+          speed: agg.avgSpeed,
+          physics: agg.avgPhysics,
+        }
+      : {
+          attack: null,
+          technique: null,
+          stamina: null,
+          defense: null,
+          speed: null,
+          physics: null,
+        };
 
-    if (numericOverall === null) {
-      setCardError('Please enter Overall (0–100) before saving.');
-      return;
-    }
+  const cardOverallForDisplay = canEdit
+    ? computedOverall
+    : hasAnyRating
+      ? agg.avgOverall
+      : null;
+
+  const saveEvaluation = async (advanceAfter: boolean) => {
+    if (!canEdit) return;
+    setCardError(null);
+    setSavedToast(null);
 
     for (const key of RADAR_STAT_KEYS) {
       if (numericRadar[key] === null) {
@@ -424,7 +459,15 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
       return;
     }
 
-    const roundedOverall = Math.round(numericOverall);
+    const roundedSkills = {
+      attack: Math.round(numericRadar.attack!),
+      technique: Math.round(numericRadar.technique!),
+      stamina: Math.round(numericRadar.stamina!),
+      defense: Math.round(numericRadar.defense!),
+      speed: Math.round(numericRadar.speed!),
+      physics: Math.round(numericRadar.physics!),
+    };
+    const roundedOverall = computeOverallFromSkills(roundedSkills);
 
     setSaving(true);
     try {
@@ -435,23 +478,23 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
         managerName: `${managerProfile.firstName} ${managerProfile.lastName}`,
         skill: roundedOverall,
         overall: roundedOverall,
-        attack: Math.round(numericRadar.attack!),
-        technique: Math.round(numericRadar.technique!),
-        stamina: Math.round(numericRadar.stamina!),
-        defense: Math.round(numericRadar.defense!),
-        speed: Math.round(numericRadar.speed!),
-        physics: Math.round(numericRadar.physics!),
+        attack: roundedSkills.attack,
+        technique: roundedSkills.technique,
+        stamina: roundedSkills.stamina,
+        defense: roundedSkills.defense,
+        speed: roundedSkills.speed,
+        physics: roundedSkills.physics,
         assessedPositions: chosenPositions,
-        notes: notes.trim().slice(0, 400),
+        notes: myRating?.notes || '',
         updatedAt: serverTimestamp(),
       });
-      setSavedToast(true);
+      setSavedToast('Your Technical Committee vote was saved.');
       if (advanceAfter && hasNext) {
         setTimeout(() => {
           onAdvanceNext();
         }, 220);
       } else {
-        setTimeout(() => setSavedToast(false), 2600);
+        setTimeout(() => setSavedToast(null), 2600);
       }
     } catch (err) {
       try {
@@ -464,8 +507,36 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
     }
   };
 
+  const handleRemoveMyVote = async () => {
+    if (!canEdit || !myRating) return;
+    setCardError(null);
+    setSavedToast(null);
+    setRemovingVote(true);
+    try {
+      await deleteDoc(doc(db, 'player_ratings', myRating.id));
+      setSavedToast('Your vote was removed.');
+      setTimeout(() => setSavedToast(null), 2400);
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.DELETE, `player_ratings/${myRating.id}`);
+      } catch (wrapped) {
+        setCardError(wrapped instanceof Error ? wrapped.message : 'Failed to remove vote.');
+      }
+    } finally {
+      setRemovingVote(false);
+    }
+  };
+
   const initials = `${player.firstName?.[0] || ''}${player.lastName?.[0] || ''}`.toUpperCase() || 'PL';
   const displayPrimaryPos = pos1 || originalPositions[0] || '';
+  const voteRatioLabel =
+    agg.ratingCount > 0
+      ? technicalCommitteeCount > 0
+        ? `${agg.ratingCount}/${Math.max(technicalCommitteeCount, agg.ratingCount)} TC voted`
+        : `${agg.ratingCount} TC vote${agg.ratingCount === 1 ? '' : 's'}`
+      : agg.source === 'self'
+        ? 'Self-assessed'
+        : 'Pending TC';
 
   return (
     <div className="bg-white border border-slate-200 rounded-[24px] shadow-xl overflow-hidden flex flex-col">
@@ -505,14 +576,14 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
               OVR
             </span>
             <div className="font-display text-4xl font-extrabold font-mono-tabular leading-none tracking-tight text-white">
-              {numericOverall !== null ? Math.round(numericOverall) : '—'}
+              {cardOverallForDisplay !== null ? Math.round(cardOverallForDisplay) : '—'}
             </div>
             <div className="text-xs font-mono-tabular font-extrabold tracking-wider uppercase text-emerald-300">
               {displayPrimaryPos || '—'}
             </div>
             <div className="pt-0.5">
               <SkillArrowBadge
-                skill={numericOverall}
+                skill={cardOverallForDisplay}
                 size="md"
                 variant="pitch"
                 thresholds={skillArrowThresholds}
@@ -523,9 +594,9 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
           <div className="flex-1 flex justify-center">
             <div
               className="relative w-24 h-24 flex items-center justify-center shrink-0"
-              title={`Overall: ${numericOverall !== null ? numericOverall : 'Unrated'} · Speed: ${numericRadar.speed !== null ? numericRadar.speed : 'Unrated'}`}
+              title={`Overall: ${cardOverallForDisplay !== null ? cardOverallForDisplay : 'Unrated'} · Speed: ${cardRadarForDisplay.speed !== null ? cardRadarForDisplay.speed : 'Unrated'}`}
             >
-              <StaminaPerimeterRing stamina={numericRadar.speed} size={96} variant="pitch" label="Speed" />
+              <StaminaPerimeterRing stamina={cardRadarForDisplay.speed} size={96} variant="pitch" label="Speed" />
 
               {player.approvedPhotoUrl && !imgFailed ? (
                 <img
@@ -565,9 +636,13 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
             {hasAnyRating && (
               <>
                 <span aria-hidden="true" className="text-slate-500">·</span>
-                <span className="text-emerald-300">OVR {Math.round(agg.avgOverall)}</span>
+                <span className="text-emerald-300">
+                  Club OVR {Math.round(agg.avgOverall)}
+                </span>
               </>
             )}
+            <span aria-hidden="true" className="text-slate-500">·</span>
+            <span className="text-sky-200">{voteRatioLabel}</span>
             {mvpCount > 0 && (
               <>
                 <span aria-hidden="true" className="text-slate-500">·</span>
@@ -585,7 +660,7 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
 
         {/* Hexagon Player Stats Radar (6 Factors) inside FIFA Crest */}
         <div className="mt-2.5 pt-2 border-t border-white/10">
-          <PlayerStatsRadar values={numericRadar} size={220} variant="dark" />
+          <PlayerStatsRadar values={cardRadarForDisplay} size={220} variant="dark" />
         </div>
       </div>
 
@@ -593,38 +668,34 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
       <div className="p-4 space-y-3.5">
         {canEdit ? (
           <>
-            {/* Separate Overall Rating Control (Not part of Hexagon Radar) */}
-            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  Overall Score
+            {/* Technical Committee Average & Status Summary */}
+            <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="inline-flex items-center gap-1 font-semibold text-sky-800">
+                  <ShieldCheck className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                  <span>
+                    {agg.ratingCount > 0
+                      ? `Club Avg (${voteRatioLabel}): OVR ${agg.avgOverall}`
+                      : agg.source === 'self'
+                        ? `Self-Assessed: OVR ${agg.avgOverall}`
+                        : 'No TC votes yet'}
+                  </span>
                 </span>
-                {radarMean !== null && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOverallStr(String(radarMean));
-                      setCardError(null);
-                    }}
-                    title="Set Overall to average of the 6 radar factors"
-                    className="text-[10px] font-mono-tabular font-semibold text-emerald-700 hover:text-emerald-800 hover:underline"
-                  >
-                    Use avg ({radarMean})
-                  </button>
-                )}
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                    myRating
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-slate-200/80 text-slate-600'
+                  }`}
+                >
+                  {myRating ? 'Your vote saved' : 'Not voted'}
+                </span>
               </div>
-              <CompactStatSlider
-                id={`overall-input-${player.uid}`}
-                label="Overall"
+              <ReadOnlyStatBar
+                label="Your Overall (Avg of 6)"
                 shortLabel="OVR"
-                valueStr={overallStr}
-                numericValue={numericOverall}
+                numericValue={computedOverall}
                 thresholds={skillArrowThresholds}
-                onValueChange={(next) => {
-                  setOverallStr(next);
-                  setCardError(null);
-                }}
-                ariaLabel={`Overall rating slider for ${player.firstName} ${player.lastName}`}
                 prominent={true}
               />
             </div>
@@ -771,52 +842,71 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
             {savedToast && (
               <div className="p-2 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                <span>Saved rating.</span>
+                <span>{savedToast}</span>
               </div>
             )}
 
             {/* Save Actions */}
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                disabled={saving}
-                onClick={() => saveEvaluation(false)}
-                className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors"
-              >
-                {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                Save
-              </button>
-              {hasNext && (
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              {myRating ? (
                 <button
                   type="button"
-                  disabled={saving}
-                  onClick={() => saveEvaluation(true)}
-                  className="px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors"
+                  disabled={saving || removingVote}
+                  onClick={handleRemoveMyVote}
+                  title="Remove your Technical Committee vote for this player"
+                  className="px-2.5 py-2 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-xs font-semibold inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50 transition-colors"
                 >
-                  <span>Save &amp; Next</span>
-                  <ChevronRight className="w-3.5 h-3.5" />
+                  {removingVote ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                  Clear
                 </button>
+              ) : (
+                <span />
               )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={saving || removingVote}
+                  onClick={() => saveEvaluation(false)}
+                  className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors"
+                >
+                  {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+                  Save
+                </button>
+                {hasNext && (
+                  <button
+                    type="button"
+                    disabled={saving || removingVote}
+                    onClick={() => saveEvaluation(true)}
+                    className="px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 transition-colors"
+                  >
+                    <span>Save &amp; Next</span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
             </div>
           </>
         ) : (
           <>
-            {/* Read-Only Overall Rating Bar */}
+            {/* Locked Read-Only Overall Rating Bar */}
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                <span className="inline-flex items-center gap-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  <Lock className="w-3 h-3 text-slate-400" />
                   Overall Score
                 </span>
-                {!hasAnyRating && (
-                  <span className="text-[10px] font-medium text-slate-400">
-                    Not rated yet
-                  </span>
-                )}
+                <span className="text-[10px] font-medium text-slate-500">
+                  {agg.source === 'committee'
+                    ? `Technical Committee (${voteRatioLabel})`
+                    : agg.source === 'self'
+                      ? 'Initial self-assessment'
+                      : 'Not rated yet'}
+                </span>
               </div>
               <ReadOnlyStatBar
-                label="Overall"
+                label="Overall (Avg)"
                 shortLabel="OVR"
-                numericValue={numericOverall}
+                numericValue={cardOverallForDisplay}
                 thresholds={skillArrowThresholds}
                 prominent={true}
               />
@@ -831,7 +921,7 @@ const SinglePlayerCard: React.FC<SinglePlayerCardProps> = ({
                     key={key}
                     label={meta.label}
                     shortLabel={meta.short}
-                    numericValue={numericRadar[key]}
+                    numericValue={cardRadarForDisplay[key]}
                     thresholds={skillArrowThresholds}
                   />
                 );
@@ -883,7 +973,8 @@ export const PlayerRatingDeck: React.FC<PlayerRatingDeckProps> = ({
   ratings,
   completedMatches,
   skillArrowThresholds,
-  canEdit = true,
+  canEdit = false,
+  technicalCommitteeCount = 0,
 }) => {
   const shouldReduceMotion = useReducedMotion();
   const resolvedSkillThresholds = useMemo(
@@ -1086,10 +1177,16 @@ export const PlayerRatingDeck: React.FC<PlayerRatingDeckProps> = ({
       {/* Top Filter & Alphabet Bar */}
       <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
             <h2 className="text-base font-semibold text-slate-900">
-              {canEdit ? 'Player Cards & Ratings' : 'Player Cards'}
+              {canEdit ? 'Player Cards · Technical Committee' : 'Player Cards'}
             </h2>
+            {!canEdit && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-medium text-slate-600">
+                <Lock className="w-3 h-3 text-slate-500" />
+                Locked
+              </span>
+            )}
             {hasMyCard && activePlayer?.uid !== user.uid && (
               <button
                 type="button"
@@ -1295,6 +1392,7 @@ export const PlayerRatingDeck: React.FC<PlayerRatingDeckProps> = ({
                       hasNext={filteredPlayers.length > 1}
                       skillArrowThresholds={resolvedSkillThresholds}
                       canEdit={canEdit}
+                      technicalCommitteeCount={technicalCommitteeCount}
                       onAdvanceNext={goNext}
                     />
                   </motion.div>

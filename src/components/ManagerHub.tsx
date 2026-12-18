@@ -9,12 +9,14 @@ import {
   Clock,
   LayoutGrid,
   Loader2,
+  Lock,
   Palette,
   Plus,
   Save,
   Search,
   Sparkles,
   Trash2,
+  Unlock,
   Users,
   X,
   XCircle,
@@ -38,12 +40,19 @@ import {
 import {
   aggregatePlayerRatings,
   buildFinalizedEntriesFromMatch,
+  computePollDeadlineIso,
   computeTeammateCoOccurrence,
   computeWeeklyScheduleDates,
   DAY_NAMES,
   DEFAULT_MAX_PLAYERS,
+  DEFAULT_MONTHLY_FEE,
+  DEFAULT_POLL_DEADLINE_TIME,
   formatMatchDateTitle,
   formatMatchDisplayTitle,
+  formatScheduleLabel,
+  formatShortDateTime,
+  getAttendanceWindow,
+  getEffectivePollDeadlineConfig,
   getIsoWeekKey,
   getMonthKey,
   isRedundantMatchTitle,
@@ -123,7 +132,9 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
   const [newMatchDate, setNewMatchDate] = useState(() =>
     toLocalDateInputValue(computeWeeklyScheduleDates(settings).kickoffIso)
   );
+  const initialDeadlineCfg = getEffectivePollDeadlineConfig(settings);
   const [newMatchTime, setNewMatchTime] = useState(settings.matchTime || '21:00');
+  const [newMatchDeadlineTime, setNewMatchDeadlineTime] = useState(initialDeadlineCfg.time);
   const [newMatchMaxPlayers, setNewMatchMaxPlayers] = useState<number>(
     settings.maxPlayers ?? DEFAULT_MAX_PLAYERS
   );
@@ -133,6 +144,12 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
   const [showPollPanel, setShowPollPanel] = useState(false);
   const [matchModeOverride, setMatchModeOverride] = useState<'active' | 'post_match' | null>(null);
   const [selectedPostMatchId, setSelectedPostMatchId] = useState<string>('');
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 15_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   // Optimistic formation state while auto-saving pitch edits to Firestore
   const [draftFormation, setDraftFormation] = useState<TeamFormation | null>(null);
@@ -153,11 +170,16 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
   // Schedule & limit settings state
   const [pollOpenDay, setPollOpenDay] = useState(settings.pollOpenDay);
   const [pollOpenTime, setPollOpenTime] = useState(settings.pollOpenTime);
+  const [pollDeadlineDay, setPollDeadlineDay] = useState(initialDeadlineCfg.day);
+  const [pollDeadlineTime, setPollDeadlineTime] = useState(initialDeadlineCfg.time);
   const [matchDay, setMatchDay] = useState(settings.matchDay);
   const [matchTime, setMatchTime] = useState(settings.matchTime);
   const [matchLocation, setMatchLocation] = useState(settings.matchLocation);
   const [maxPlayersInput, setMaxPlayersInput] = useState<number>(
     settings.maxPlayers ?? DEFAULT_MAX_PLAYERS
+  );
+  const [monthlyFeeInput, setMonthlyFeeInput] = useState<number>(
+    settings.monthlyFee ?? DEFAULT_MONTHLY_FEE
   );
   const [defaultColors, setDefaultColors] = useState<string[]>(() =>
     [0, 1, 2, 3].map((i) => normalizeStandardTeamColor(settings.defaultTeamColors[i], i))
@@ -167,20 +189,30 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
   );
 
   useEffect(() => {
+    const deadlineCfg = getEffectivePollDeadlineConfig(settings);
     setPollOpenDay(settings.pollOpenDay);
     setPollOpenTime(settings.pollOpenTime);
+    setPollDeadlineDay(deadlineCfg.day);
+    setPollDeadlineTime(deadlineCfg.time);
     setMatchDay(settings.matchDay);
     setMatchTime(settings.matchTime);
     setMatchLocation(settings.matchLocation);
     setNewMatchLocation(settings.matchLocation);
     setNewMatchTime(settings.matchTime || '21:00');
+    setNewMatchDeadlineTime(deadlineCfg.time);
     setNewMatchMaxPlayers(settings.maxPlayers ?? DEFAULT_MAX_PLAYERS);
     setMaxPlayersInput(settings.maxPlayers ?? DEFAULT_MAX_PLAYERS);
+    setMonthlyFeeInput(settings.monthlyFee ?? DEFAULT_MONTHLY_FEE);
     setDefaultColors(
       [0, 1, 2, 3].map((i) => normalizeStandardTeamColor(settings.defaultTeamColors[i], i))
     );
     setSkillThresholdsInput(normalizeSkillArrowThresholds(settings.skillArrowThresholds));
   }, [settings]);
+
+  const activePollWindow = useMemo(
+    () => (activeMatch ? getAttendanceWindow(activeMatch, now) : null),
+    [activeMatch, now]
+  );
 
   const activeSkillThresholds = useMemo(
     () => normalizeSkillArrowThresholds(settings.skillArrowThresholds),
@@ -440,6 +472,21 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
         }
       }
 
+      const deadlineCfg = getEffectivePollDeadlineConfig(settings);
+      const deadlineTimeToUse = /^\d{2}:\d{2}$/.test(newMatchDeadlineTime)
+        ? newMatchDeadlineTime
+        : deadlineCfg.time;
+      const effectiveDeadlineDay =
+        deadlineCfg.day === settings.matchDay ? kickoffDate.getDay() : deadlineCfg.day;
+      const pollLocksAtIso = computePollDeadlineIso(
+        kickoffDate,
+        effectiveDeadlineDay,
+        deadlineTimeToUse
+      );
+      const pollOpensAtIso = new Date(
+        Math.min(Date.now(), Date.parse(schedule.opensAtIso))
+      ).toISOString();
+
       const teamColors = [0, 1, 2, 3].map((i) =>
         normalizeStandardTeamColor(settings.defaultTeamColors[i], i)
       );
@@ -455,8 +502,9 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
         weekKey: getIsoWeekKey(kickoffDate),
         location: newMatchLocation.trim() || settings.matchLocation,
         kickoffIso: kickoffDate.toISOString(),
-        pollOpensAtIso: schedule.opensAtIso,
-        pollLocksAtIso: schedule.locksAtIso,
+        pollOpensAtIso,
+        pollLocksAtIso,
+        pollReopened: false,
         status: 'open',
         teamCount: 2,
         teamColors,
@@ -469,12 +517,15 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
         batch.set(doc(db, 'settings', 'clubConfig'), {
           pollOpenDay: settings.pollOpenDay,
           pollOpenTime: settings.pollOpenTime,
-          pollLockDay: settings.pollLockDay ?? 3,
-          pollLockTime: settings.pollLockTime || '18:00',
+          pollLockDay: deadlineCfg.day,
+          pollLockTime: deadlineCfg.time,
+          pollDeadlineDay: deadlineCfg.day,
+          pollDeadlineTime: deadlineCfg.time,
           matchDay: settings.matchDay,
           matchTime: settings.matchTime,
           matchLocation: settings.matchLocation,
           maxPlayers: safeMaxPlayers,
+          monthlyFee: settings.monthlyFee ?? DEFAULT_MONTHLY_FEE,
           defaultTeamColors: teamColors,
           skillArrowThresholds: activeSkillThresholds,
           updatedBy: user.uid,
@@ -489,13 +540,40 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
       setShowManualBuilder(false);
       setShowCreatePollForm(false);
       setNotice(
-        `New match poll opened (confirmed player limit: ${safeMaxPlayers}). All players can now submit their attendance.`
+        `New match poll opened (limit: ${safeMaxPlayers}, deadline: ${formatShortDateTime(pollLocksAtIso)}). All players can now submit their attendance.`
       );
     } catch (err) {
       try {
         handleFirestoreError(err, OperationType.CREATE, 'matches');
       } catch (wrapped) {
         setError(wrapped instanceof Error ? wrapped.message : 'Failed to create match poll.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTogglePollLock = async (lock: boolean) => {
+    if (!activeMatch) return;
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    try {
+      await updateDoc(doc(db, 'matches', activeMatch.id), {
+        status: lock ? 'locked' : 'open',
+        pollReopened: !lock,
+        updatedAt: serverTimestamp(),
+      });
+      setNotice(
+        lock
+          ? 'Poll locked. Players can no longer change their votes until a manager opens it.'
+          : 'Poll reopened. Players can now submit or update their votes again.'
+      );
+    } catch (err) {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `matches/${activeMatch.id}`);
+      } catch (wrapped) {
+        setError(wrapped instanceof Error ? wrapped.message : 'Failed to update poll lock status.');
       }
     } finally {
       setBusy(false);
@@ -811,27 +889,64 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
     setBusy(true);
     try {
       const safeMaxPlayers = Math.max(4, Math.min(100, Math.round(Number(maxPlayersInput) || DEFAULT_MAX_PLAYERS)));
+      const rawFee = Number(monthlyFeeInput);
+      const safeMonthlyFee =
+        Number.isFinite(rawFee) && rawFee >= 1 && rawFee <= 1000
+          ? Math.round(rawFee * 100) / 100
+          : DEFAULT_MONTHLY_FEE;
+      const safeDeadlineDay = Math.max(0, Math.min(6, Math.round(Number(pollDeadlineDay))));
+      const safeDeadlineTime = /^\d{2}:\d{2}$/.test(pollDeadlineTime)
+        ? pollDeadlineTime
+        : DEFAULT_POLL_DEADLINE_TIME;
       const normalizedDefaults = [0, 1, 2, 3].map((i) => normalizeStandardTeamColor(defaultColors[i], i));
       const cleanThresholds: SkillArrowThresholds = [t0, t1, t2, t3];
-      await setDoc(doc(db, 'settings', 'clubConfig'), {
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'settings', 'clubConfig'), {
         pollOpenDay: Number(pollOpenDay),
         pollOpenTime,
-        pollLockDay: settings.pollLockDay ?? 3,
-        pollLockTime: settings.pollLockTime || '18:00',
+        pollLockDay: safeDeadlineDay,
+        pollLockTime: safeDeadlineTime,
+        pollDeadlineDay: safeDeadlineDay,
+        pollDeadlineTime: safeDeadlineTime,
         matchDay: Number(matchDay),
         matchTime,
         matchLocation: matchLocation.trim() || 'Trillium Park Turf, Vancouver',
         maxPlayers: safeMaxPlayers,
+        monthlyFee: safeMonthlyFee,
         defaultTeamColors: normalizedDefaults,
         skillArrowThresholds: cleanThresholds,
         updatedBy: user.uid,
         updatedAt: serverTimestamp(),
       });
+
+      if (activeMatch && activeMatch.status !== 'completed') {
+        const activeKickoff = new Date(activeMatch.kickoffIso);
+        if (!Number.isNaN(activeKickoff.getTime())) {
+          const effectiveDay =
+            safeDeadlineDay === Number(matchDay) ? activeKickoff.getDay() : safeDeadlineDay;
+          const updatedLocksAtIso = computePollDeadlineIso(
+            activeKickoff,
+            effectiveDay,
+            safeDeadlineTime
+          );
+          const isFutureDeadline = Date.parse(updatedLocksAtIso) > Date.now();
+          batch.update(doc(db, 'matches', activeMatch.id), {
+            pollLocksAtIso: updatedLocksAtIso,
+            ...(isFutureDeadline && activeMatch.status === 'open' ? { pollReopened: false } : {}),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      await batch.commit();
       setMaxPlayersInput(safeMaxPlayers);
+      setMonthlyFeeInput(safeMonthlyFee);
+      setPollDeadlineDay(safeDeadlineDay);
+      setPollDeadlineTime(safeDeadlineTime);
       setDefaultColors(normalizedDefaults);
       setSkillThresholdsInput(cleanThresholds);
       setNotice(
-        `Club settings updated (player limit: ${safeMaxPlayers}, skill cutoffs: ${cleanThresholds.join(' / ')}).`
+        `Club settings updated (poll deadline: ${formatScheduleLabel(safeDeadlineDay, safeDeadlineTime)}, player limit: ${safeMaxPlayers}, monthly fee: $${safeMonthlyFee}).`
       );
     } catch (err) {
       try {
@@ -1022,7 +1137,7 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
                   </div>
                   <div className="sm:col-span-3">
                     <label className="block text-xs font-semibold text-slate-700 mb-1">
-                      Player Limit (Waitlist After)
+                      Player Limit
                     </label>
                     <input
                       type="number"
@@ -1034,7 +1149,19 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
                       className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono-tabular font-semibold"
                     />
                   </div>
-                  <div className="sm:col-span-12">
+                  <div className="sm:col-span-4">
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Poll Deadline Time
+                    </label>
+                    <input
+                      type="time"
+                      required
+                      value={newMatchDeadlineTime}
+                      onChange={(e) => setNewMatchDeadlineTime(e.target.value)}
+                      className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono-tabular"
+                    />
+                  </div>
+                  <div className="sm:col-span-8">
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Vancouver Pitch</label>
                     <input
                       type="text"
@@ -1097,9 +1224,64 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
                       minute: '2-digit',
                     })}
                   </span>
+                  <span className="text-slate-300" aria-hidden="true">·</span>
+                  <span
+                    className={`text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap ${
+                      activePollWindow?.isLocked
+                        ? 'text-rose-700 font-semibold'
+                        : activePollWindow?.isReopened
+                          ? 'text-emerald-700 font-semibold'
+                          : 'text-slate-500'
+                    }`}
+                  >
+                    {activePollWindow?.isLocked ? (
+                      <>
+                        <Lock className="w-3 h-3" />
+                        Poll Locked
+                      </>
+                    ) : activePollWindow?.isReopened ? (
+                      <>
+                        <Unlock className="w-3 h-3" />
+                        Poll Reopened
+                      </>
+                    ) : (
+                      <>
+                        <Clock className="w-3 h-3 text-slate-400" />
+                        Deadline {formatShortDateTime(activeMatch.pollLocksAtIso)}
+                      </>
+                    )}
+                  </span>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => handleTogglePollLock(!activePollWindow?.isLocked)}
+                    title={
+                      activePollWindow?.isLocked
+                        ? 'Reopen poll so players can vote again'
+                        : 'Lock poll now to stop player voting'
+                    }
+                    className={`px-2.5 py-1.5 rounded-lg border text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors disabled:opacity-50 ${
+                      activePollWindow?.isLocked
+                        ? 'bg-emerald-700 hover:bg-emerald-800 text-white border-emerald-700'
+                        : 'bg-white hover:bg-slate-50 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {activePollWindow?.isLocked ? (
+                      <>
+                        <Unlock className="w-3.5 h-3.5" />
+                        Open Poll
+                      </>
+                    ) : (
+                      <>
+                        <Lock className="w-3.5 h-3.5" />
+                        Lock Poll
+                      </>
+                    )}
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => setShowPollPanel((prev) => !prev)}
@@ -1689,24 +1871,54 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
             <h2 className="text-base font-semibold text-slate-900">Match Schedule, Player Limit &amp; Kit Colors</h2>
           </div>
 
-          {/* Adjustable Player Limit / Waitlist Threshold */}
-          <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
-            <div className="flex items-center justify-between gap-3">
-              <label htmlFor="max-players-input" className="text-xs font-semibold text-slate-900">
-                Confirmed Player Limit
-              </label>
-              <div className="flex items-center gap-2 shrink-0">
-                <input
-                  id="max-players-input"
-                  type="number"
-                  min={4}
-                  max={100}
-                  required
-                  value={maxPlayersInput}
-                  onChange={(e) => setMaxPlayersInput(Number(e.target.value))}
-                  className="w-24 px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-mono-tabular font-semibold text-center"
-                />
-                <span className="text-xs text-slate-500 whitespace-nowrap">players</span>
+          {/* Adjustable Player Limit & Monthly Membership Fee */}
+          <div className="grid sm:grid-cols-2 gap-4">
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="flex items-center justify-between gap-3">
+                <label htmlFor="max-players-input" className="text-xs font-semibold text-slate-900">
+                  Confirmed Player Limit
+                </label>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    id="max-players-input"
+                    type="number"
+                    min={4}
+                    max={100}
+                    required
+                    value={maxPlayersInput}
+                    onChange={(e) => setMaxPlayersInput(Number(e.target.value))}
+                    className="w-24 px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-mono-tabular font-semibold text-center"
+                  />
+                  <span className="text-xs text-slate-500 whitespace-nowrap">players</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 rounded-xl bg-slate-50 border border-slate-200">
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <label htmlFor="monthly-fee-input" className="block text-xs font-semibold text-slate-900">
+                    Monthly Fee
+                  </label>
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    Used for rolling multi-month payment coverage
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-sm font-semibold text-slate-600">$</span>
+                  <input
+                    id="monthly-fee-input"
+                    type="number"
+                    min={1}
+                    max={1000}
+                    step="any"
+                    required
+                    value={monthlyFeeInput}
+                    onChange={(e) => setMonthlyFeeInput(Number(e.target.value))}
+                    className="w-24 px-3 py-2 rounded-lg border border-slate-300 bg-white text-sm font-mono-tabular font-semibold text-center"
+                  />
+                  <span className="text-xs text-slate-500 whitespace-nowrap">/ mo</span>
+                </div>
               </div>
             </div>
           </div>
@@ -1835,6 +2047,35 @@ export const ManagerHub: React.FC<ManagerHubProps> = ({
                 onChange={(e) => setPollOpenTime(e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono-tabular"
               />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Poll Deadline Day</label>
+              <select
+                value={pollDeadlineDay}
+                onChange={(e) => setPollDeadlineDay(Number(e.target.value))}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm bg-white"
+              >
+                {DAY_NAMES.map((name, idx) => (
+                  <option key={name} value={idx}>
+                    {name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">
+                Poll Deadline Time <span className="font-normal text-slate-400">(auto-locks poll)</span>
+              </label>
+              <input
+                type="time"
+                required
+                value={pollDeadlineTime}
+                onChange={(e) => setPollDeadlineTime(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-sm font-mono-tabular"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                Poll locks automatically after this time. Managers can still reopen it anytime.
+              </p>
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">Match Day</label>
