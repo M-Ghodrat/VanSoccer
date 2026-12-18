@@ -1130,6 +1130,11 @@ export const SoccerPitch: React.FC<SoccerPitchProps> = ({
   const activeFormation = viewingOriginal && originalFormation ? originalFormation : formation;
 
   const computeTeamAverages = (team: FormationTeam) => {
+    const emptyLines = {
+      def: { count: 0, score: 0 },
+      mid: { count: 0, score: 0 },
+      att: { count: 0, score: 0 },
+    };
     if (team.players.length === 0) {
       return {
         avgAge: 0,
@@ -1141,6 +1146,7 @@ export const SoccerPitch: React.FC<SoccerPitchProps> = ({
         avgDefense: 0,
         avgSpeed: 0,
         avgPhysics: 0,
+        lines: emptyLines,
       };
     }
     const n = team.players.length;
@@ -1152,6 +1158,52 @@ export const SoccerPitch: React.FC<SoccerPitchProps> = ({
     const avgDefense = team.players.reduce((s, p) => s + (p.avgDefense ?? p.avgSkill), 0) / n;
     const avgSpeed = team.players.reduce((s, p) => s + (p.avgSpeed ?? p.avgSkill), 0) / n;
     const avgPhysics = team.players.reduce((s, p) => s + (p.avgPhysics ?? p.avgSkill), 0) / n;
+
+    const defPlayers = team.players.filter((p) => ['LB', 'CB', 'RB'].includes(p.assignedPosition));
+    const midPlayers = team.players.filter((p) =>
+      ['CDM', 'LM', 'CM', 'RM', 'CAM'].includes(p.assignedPosition)
+    );
+    const attPlayers = team.players.filter((p) => ['LW', 'RW', 'ST'].includes(p.assignedPosition));
+
+    const defScore =
+      defPlayers.length > 0
+        ? defPlayers.reduce((s, p) => {
+            const att = p.avgAttack ?? p.avgSkill;
+            const tec = p.avgTechnique ?? p.avgSkill;
+            const sta = p.avgStamina;
+            const def = p.avgDefense ?? p.avgSkill;
+            const spd = p.avgSpeed ?? p.avgSkill;
+            const phy = p.avgPhysics ?? p.avgSkill;
+            return s + def * 0.4 + phy * 0.2 + spd * 0.16 + sta * 0.12 + tec * 0.07 + att * 0.05;
+          }, 0) / defPlayers.length
+        : 0;
+
+    const midScore =
+      midPlayers.length > 0
+        ? midPlayers.reduce((s, p) => {
+            const att = p.avgAttack ?? p.avgSkill;
+            const tec = p.avgTechnique ?? p.avgSkill;
+            const sta = p.avgStamina;
+            const def = p.avgDefense ?? p.avgSkill;
+            const spd = p.avgSpeed ?? p.avgSkill;
+            const phy = p.avgPhysics ?? p.avgSkill;
+            return s + tec * 0.26 + sta * 0.22 + def * 0.14 + att * 0.14 + spd * 0.12 + phy * 0.12;
+          }, 0) / midPlayers.length
+        : 0;
+
+    const attScore =
+      attPlayers.length > 0
+        ? attPlayers.reduce((s, p) => {
+            const att = p.avgAttack ?? p.avgSkill;
+            const tec = p.avgTechnique ?? p.avgSkill;
+            const sta = p.avgStamina;
+            const def = p.avgDefense ?? p.avgSkill;
+            const spd = p.avgSpeed ?? p.avgSkill;
+            const phy = p.avgPhysics ?? p.avgSkill;
+            return s + att * 0.4 + spd * 0.22 + tec * 0.2 + phy * 0.08 + sta * 0.06 + def * 0.04;
+          }, 0) / attPlayers.length
+        : 0;
+
     return {
       avgAge,
       avgOverall,
@@ -1162,6 +1214,11 @@ export const SoccerPitch: React.FC<SoccerPitchProps> = ({
       avgDefense,
       avgSpeed,
       avgPhysics,
+      lines: {
+        def: { count: defPlayers.length, score: defScore },
+        mid: { count: midPlayers.length, score: midScore },
+        att: { count: attPlayers.length, score: attScore },
+      },
     };
   };
 
@@ -2086,6 +2143,35 @@ export const SoccerPitch: React.FC<SoccerPitchProps> = ({
                           </td>
                           <td className="py-1.5 pl-1 pr-2.5 text-center font-mono-tabular text-[11px] text-slate-700">
                             {Math.round(stats.avgPhysics)}
+                          </td>
+                        </tr>
+                        <tr className="bg-slate-100/70 border-t border-slate-200/80 text-[10px] font-medium text-slate-600">
+                          <td colSpan={8} className="py-1.5 px-3">
+                            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+                              <span className="uppercase tracking-wider font-semibold text-slate-500">
+                                Line Balance
+                              </span>
+                              <div className="flex items-center gap-3 font-mono-tabular">
+                                <span>
+                                  DEF ({stats.lines.def.count}):{' '}
+                                  <strong className="text-slate-900">
+                                    {stats.lines.def.count > 0 ? Math.round(stats.lines.def.score) : '—'}
+                                  </strong>
+                                </span>
+                                <span>
+                                  MID ({stats.lines.mid.count}):{' '}
+                                  <strong className="text-slate-900">
+                                    {stats.lines.mid.count > 0 ? Math.round(stats.lines.mid.score) : '—'}
+                                  </strong>
+                                </span>
+                                <span>
+                                  ATT ({stats.lines.att.count}):{' '}
+                                  <strong className="text-slate-900">
+                                    {stats.lines.att.count > 0 ? Math.round(stats.lines.att.score) : '—'}
+                                  </strong>
+                                </span>
+                              </div>
+                            </div>
                           </td>
                         </tr>
                       </tfoot>

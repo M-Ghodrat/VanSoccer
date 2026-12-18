@@ -75,6 +75,8 @@ import { StatsView } from './components/StatsView';
 import { EducationView } from './components/EducationView';
 import { ClubRibbon } from './components/ClubRibbon';
 import { ClubBrandMark } from './components/ClubBrandMark';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { clearGmailAccessToken } from './utils/gmailAuth';
 import { formatPhoneNumber } from './utils/phone';
 
@@ -875,15 +877,18 @@ export default function App() {
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={handleSignOut}
-          aria-label="Sign Out"
-          title="Sign Out"
-          className="p-2 rounded-lg text-slate-500 hover:text-rose-700 hover:bg-slate-100 transition-colors shrink-0"
-        >
-          <LogOut className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <PWAInstallButton />
+          <button
+            type="button"
+            onClick={handleSignOut}
+            aria-label="Sign Out"
+            title="Sign Out"
+            className="p-2 rounded-lg text-slate-500 hover:text-rose-700 hover:bg-slate-100 transition-colors shrink-0"
+          >
+            <LogOut className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Mobile Slide-Over Left Drawer */}
@@ -1159,8 +1164,11 @@ export default function App() {
           <div className="flex-1" />
         )}
 
-        {/* Sidebar Footer: Expand toggle (when collapsed) + User Profile Trigger + Sign Out icon */}
+        {/* Sidebar Footer: Install App + Expand toggle (when collapsed) + User Profile Trigger + Sign Out icon */}
         <div className="p-2 border-t border-slate-200 space-y-1.5 shrink-0">
+          <div className={sidebarCollapsed ? 'flex justify-center' : ''}>
+            <PWAInstallButton compact={sidebarCollapsed} fullWidth={!sidebarCollapsed} />
+          </div>
           {sidebarCollapsed && (
             <button
               type="button"
@@ -1576,6 +1584,7 @@ export default function App() {
           </div>
         </div>
       )}
+      <OfflineIndicator />
     </div>
   );
 }

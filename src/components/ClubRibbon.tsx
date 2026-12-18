@@ -238,12 +238,12 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
   const sectionStyle: React.CSSProperties = {
     backgroundColor: bgColor,
     color: textColor,
-    borderTopStyle: borderAccent || isFramed ? 'solid' : 'none',
-    borderTopWidth: borderAccent ? '3px' : isFramed ? '1px' : '0px',
-    borderTopColor: borderAccent ? accentColor : sectionBorderColor,
+    borderTopStyle: isFramed ? 'solid' : 'none',
+    borderTopWidth: isFramed ? '1px' : '0px',
+    borderTopColor: 'rgba(138, 1, 0, 0.4)',
     borderBottomStyle: 'solid',
-    borderBottomWidth: '1px',
-    borderBottomColor: borderAccent ? hexWithAlpha(accentColor, 0.35) : sectionBorderColor,
+    borderBottomWidth: borderAccent ? '2px' : '1px',
+    borderBottomColor: borderAccent ? accentColor : sectionBorderColor,
     borderLeftStyle: isFramed ? 'solid' : 'none',
     borderLeftWidth: isFramed ? '1px' : '0px',
     borderLeftColor: sectionBorderColor,
@@ -252,21 +252,42 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
     borderRightColor: sectionBorderColor,
   };
 
+  const renderSocietyTopBar = () => (
+    <div
+      style={
+        borderAccent
+          ? { borderBottomColor: hexWithAlpha(accentColor, 0.55) }
+          : undefined
+      }
+      className="w-full bg-gradient-to-r from-[#860100] via-[#A70100] to-[#900100] text-white px-3 sm:px-5 py-1.5 flex items-center justify-start border-b border-black/15 select-none"
+    >
+      <div className="flex flex-col leading-tight min-w-0">
+        <span className="font-display font-bold text-xs sm:text-[13px] tracking-[0.03em] text-white truncate">
+          Persepolis Vancouver Football Club Society
+        </span>
+        <span className="font-display font-semibold text-[10px] tracking-[0.08em] text-white/80 leading-none mt-0.5">
+          PVFCS
+        </span>
+      </div>
+    </div>
+  );
+
   if (activeItems.length === 0) {
     if (!isPreview) return null;
     return (
       <div className={outerWrapperClass} style={outerWrapperStyle}>
         <div
           style={sectionStyle}
-          className={`w-full rounded-xl overflow-hidden ${containerPaddingClass} flex items-center justify-center gap-2 text-xs`}
+          className="w-full rounded-xl overflow-hidden shadow-xs"
         >
-          <span
-            style={{ backgroundColor: accentColor }}
-            className="w-2 h-2 rounded-full shrink-0"
-          />
-          <span style={{ color: mutedTextColor }}>
-            Add an active, non-expired ad or announcement to preview
-          </span>
+          {renderSocietyTopBar()}
+          <div
+            className={`w-full ${containerPaddingClass} flex items-center justify-center text-xs`}
+          >
+            <span style={{ color: mutedTextColor }}>
+              Add an active, non-expired ad or announcement to preview
+            </span>
+          </div>
         </div>
       </div>
     );
@@ -380,7 +401,7 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
       return (
         <div
           style={{ borderColor: dividerColor }}
-          className="flex items-center gap-2.5 sm:gap-3 shrink-0 pr-3.5 sm:pr-4 border-r border-dashed select-none"
+          className="flex items-center gap-2.5 sm:gap-3 shrink-0 pr-3.5 sm:pr-4 border-r select-none"
         >
           <ClubBrandMark
             size={isSlimMode ? 'sm' : isTall ? 'md' : 'sm'}
@@ -403,7 +424,7 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
     return (
       <div
         style={{ borderColor: dividerColor }}
-        className="flex items-center gap-2.5 sm:gap-3 shrink-0 pr-3.5 sm:pr-4 border-r border-dashed"
+        className="flex items-center gap-2.5 sm:gap-3 shrink-0 pr-3.5 sm:pr-4 border-r"
       >
         <div className="relative shrink-0">
           {safeOwnerAvatar ? (
@@ -508,7 +529,7 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
         className={`${textHeight} flex flex-col justify-between min-w-0 flex-1 py-0.5`}
       >
         {/* Row 1: Title & Category */}
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-baseline gap-1.5 min-w-0">
           <span
             style={{ color: textColor }}
             className={`font-bold truncate leading-tight ${
@@ -518,12 +539,17 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
             {item.title}
           </span>
           {item.category && !isSlimMode && (
-            <span
-              style={{ color: subtleTextColor }}
-              className="text-[10px] font-semibold uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/10 shrink-0"
-            >
-              {item.category}
-            </span>
+            <>
+              <span aria-hidden="true" style={{ color: subtleTextColor }} className="text-xs shrink-0">
+                ·
+              </span>
+              <span
+                style={{ color: accentColor }}
+                className="text-[11px] font-semibold truncate shrink-0 max-w-[140px]"
+              >
+                {item.category}
+              </span>
+            </>
           )}
         </div>
 
@@ -599,6 +625,53 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
   const selectedSafeUrl = selectedItem?.website ? normalizeSafeHttpUrl(selectedItem.website) : '';
   const selectedMedia = selectedItem ? resolveMedia(selectedItem) : null;
 
+  const adControls =
+    showControls && config.mode === 'moving' ? (
+      <button
+        type="button"
+        onClick={() => setPaused((p) => !p)}
+        aria-label={paused ? 'Play ribbon' : 'Pause ribbon'}
+        title={paused ? 'Play' : 'Pause'}
+        style={{
+          backgroundColor: cardBgColor,
+          borderColor: cardBorderColor,
+          color: textColor,
+        }}
+        className="p-1.5 rounded-lg border opacity-80 hover:opacity-100 transition-opacity shrink-0"
+      >
+        {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+      </button>
+    ) : showControls && config.mode === 'static' && activeItems.length > 1 ? (
+      <div className="flex items-center gap-0.5 shrink-0">
+        <span
+          style={{ color: subtleTextColor }}
+          className="text-[11px] font-mono-tabular mr-1"
+        >
+          {safeStaticIdx + 1}/{activeItems.length}
+        </span>
+        <button
+          type="button"
+          onClick={() =>
+            setStaticIndex((i) => (i - 1 + activeItems.length) % activeItems.length)
+          }
+          aria-label="Previous ribbon item"
+          style={{ color: mutedTextColor }}
+          className="p-1 rounded-md hover:opacity-100 opacity-85 transition-opacity"
+        >
+          <ChevronLeft className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => setStaticIndex((i) => (i + 1) % activeItems.length)}
+          aria-label="Next ribbon item"
+          style={{ color: mutedTextColor }}
+          className="p-1 rounded-md hover:opacity-100 opacity-85 transition-opacity"
+        >
+          <ChevronRight className="w-4 h-4" />
+        </button>
+      </div>
+    ) : null;
+
   return (
     <>
       <div className={outerWrapperClass} style={outerWrapperStyle}>
@@ -609,11 +682,29 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
           onMouseLeave={() => setHoveringStatic(false)}
           className={`w-full overflow-hidden ${isFramed ? 'rounded-xl shadow-xs' : ''}`}
         >
-          <div className={`w-full ${containerPaddingClass} flex items-center justify-between gap-3`}>
+          {/* Narrow Crimson Society Brand Bar */}
+          {renderSocietyTopBar()}
+
+          {/* Advertisement Showcase Area */}
+          <div className={`relative w-full ${containerPaddingClass} flex items-center justify-between gap-3`}>
             {config.mode === 'moving' ? (
-              <>
+              <div className="relative flex-1 min-w-0 overflow-hidden">
                 <div
-                  className={`club-ribbon-marquee flex-1 min-w-0 overflow-hidden ${
+                  aria-hidden="true"
+                  style={{
+                    background: `linear-gradient(to right, ${bgColor}, transparent)`,
+                  }}
+                  className="pointer-events-none absolute inset-y-0 left-0 w-6 sm:w-10 z-10"
+                />
+                <div
+                  aria-hidden="true"
+                  style={{
+                    background: `linear-gradient(to left, ${bgColor}, transparent)`,
+                  }}
+                  className="pointer-events-none absolute inset-y-0 right-0 w-6 sm:w-10 z-10"
+                />
+                <div
+                  className={`club-ribbon-marquee w-full overflow-hidden ${
                     paused ? 'club-ribbon-paused' : ''
                   }`}
                 >
@@ -642,85 +733,37 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
                     ))}
                   </div>
                 </div>
-
-                {showControls && (
-                  <button
-                    type="button"
-                    onClick={() => setPaused((p) => !p)}
-                    aria-label={paused ? 'Play ribbon' : 'Pause ribbon'}
-                    title={paused ? 'Play' : 'Pause'}
-                    style={{
-                      color: mutedTextColor,
-                      borderColor: cardBorderColor,
-                      backgroundColor: cardBgColor,
-                    }}
-                    className="p-2 rounded-lg border hover:opacity-90 transition-opacity shrink-0"
-                  >
-                    {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
-                  </button>
-                )}
-              </>
+              </div>
             ) : (
-              <>
-                {(() => {
-                  const meta = TYPE_META[currentStaticItem.type] || TYPE_META.announcement;
-                  return (
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => setSelectedItem(currentStaticItem)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          setSelectedItem(currentStaticItem);
-                        }
-                      }}
-                      className="flex-1 min-w-0 flex items-center gap-3.5 sm:gap-4 text-left group rounded-xl py-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2"
-                    >
-                      {/* 1. Member Profile Picture (80-90% of logo) & Name in FRONT */}
-                      {renderOwnerSectionInFront(currentStaticItem, avatarSizeClass, isSlim)}
-
-                      {/* 2. Business Logo */}
-                      {renderBusinessLogo(currentStaticItem, meta, logoSizeClass, isSlim)}
-
-                      {/* 3. Text regarding business info (same height as business logo) */}
-                      {renderBusinessInfoText(currentStaticItem, meta, textBlockHeightClass, isSlim, isTall)}
-                    </div>
-                  );
-                })()}
-
-                {showControls && activeItems.length > 1 && (
-                  <div className="flex items-center gap-1 shrink-0">
-                    <span
-                      style={{ color: subtleTextColor }}
-                      className="text-xs font-mono-tabular mr-1 hidden sm:inline"
-                    >
-                      {safeStaticIdx + 1}/{activeItems.length}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setStaticIndex((i) => (i - 1 + activeItems.length) % activeItems.length)
+              (() => {
+                const meta = TYPE_META[currentStaticItem.type] || TYPE_META.announcement;
+                return (
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setSelectedItem(currentStaticItem)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setSelectedItem(currentStaticItem);
                       }
-                      aria-label="Previous ribbon item"
-                      style={{ color: mutedTextColor }}
-                      className="p-2 rounded-lg hover:opacity-80 transition-opacity"
-                    >
-                      <ChevronLeft className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setStaticIndex((i) => (i + 1) % activeItems.length)}
-                      aria-label="Next ribbon item"
-                      style={{ color: mutedTextColor }}
-                      className="p-2 rounded-lg hover:opacity-80 transition-opacity"
-                    >
-                      <ChevronRight className="w-4 h-4" />
-                    </button>
+                    }}
+                    className="flex-1 min-w-0 flex items-center gap-3.5 sm:gap-4 text-left group rounded-xl py-1 cursor-pointer focus-visible:outline-none focus-visible:ring-2"
+                  >
+                    {/* 1. Member Profile Picture (80-90% of logo) & Name in FRONT */}
+                    {renderOwnerSectionInFront(currentStaticItem, avatarSizeClass, isSlim)}
+
+                    {/* 2. Business Logo */}
+                    {renderBusinessLogo(currentStaticItem, meta, logoSizeClass, isSlim)}
+
+                    {/* 3. Text regarding business info (same height as business logo) */}
+                    {renderBusinessInfoText(currentStaticItem, meta, textBlockHeightClass, isSlim, isTall)}
                   </div>
-                )}
-              </>
+                );
+              })()
             )}
+
+            {adControls}
           </div>
         </section>
       </div>
@@ -738,6 +781,25 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-md bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden"
           >
+            <div className="bg-gradient-to-r from-[#860100] via-[#A70100] to-[#900100] text-white px-4 py-2 flex items-center justify-between gap-2">
+              <div className="flex flex-col leading-tight min-w-0">
+                <span className="font-display font-bold text-xs tracking-[0.03em] truncate">
+                  Persepolis Vancouver Football Club Society
+                </span>
+                <span className="font-display font-semibold text-[10px] tracking-[0.08em] text-white/80 leading-none mt-0.5">
+                  PVFCS
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedItem(null)}
+                aria-label="Close"
+                className="p-1 rounded-md text-white/85 hover:text-white hover:bg-white/15 shrink-0 transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
             <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
               <div className="flex items-center gap-3.5 min-w-0">
                 {selectedItem.type === 'business' && selectedMedia.ownerName ? (
@@ -813,15 +875,6 @@ export const ClubRibbon: React.FC<ClubRibbonProps> = ({
                   </h2>
                 </div>
               </div>
-
-              <button
-                type="button"
-                onClick={() => setSelectedItem(null)}
-                aria-label="Close"
-                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 shrink-0"
-              >
-                <X className="w-4 h-4" />
-              </button>
             </div>
 
             <div className="p-5 space-y-4">
